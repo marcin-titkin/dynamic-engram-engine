@@ -59,5 +59,12 @@ target_include_directories(exp5b_qsa_kv_splice PRIVATE src)
 target_compile_options(exp5b_qsa_kv_splice PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(exp5b_qsa_kv_splice PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
 
+add_executable(dee_compat_test
+    tests/dee_compat_test.cpp
+)
+target_include_directories(dee_compat_test PRIVATE src)
+target_compile_options(dee_compat_test PRIVATE ${GRACEMONT_FLAGS})
+
 enable_testing()
 add_test(NAME dynamic_engram_smoke COMMAND dynamic_engram_smoke_test)
+add_test(NAME dee_compat COMMAND dee_compat_test)
