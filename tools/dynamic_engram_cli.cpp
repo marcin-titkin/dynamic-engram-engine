@@ -369,6 +369,7 @@ int main(int argc, char **argv) try {
             "  --dump-top-k <N>      Print the sampler's top-N candidates + EOS rank every step (debug)\n"
             "  --dump-logits-jsonl <path>  Write per-token top-N logits as JSONL (schema of tools/quality_eval.py)\n"
             "  --dump-logits-topn <N>      Depth of that dump (default 20)\n"
+            "  --tokenizer-info      Print vocab/merge/special-tag counts and encode probes, then exit\n"
             "  --expert-fmt <mode>   Cache build only: auto (default, edges A2-8L) | a2_8l (all 40 layers) | hybrid (all HYBRID)\n"
             "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
             argv[0]);
@@ -410,6 +411,7 @@ int main(int argc, char **argv) try {
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
     int sieve_k_arg = 0;
+    bool tokenizer_info = false;
     int expert_fmt_mode = 0;   // 0 = auto (current policy), 1 = a2_8l (all layers), 2 = hybrid (all layers)
     int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
@@ -419,6 +421,7 @@ int main(int argc, char **argv) try {
         if      (a == "--engram" && i + 1 < argc)         engram_path = argv[++i];
         else if (a == "--cache" && i + 1 < argc)          cache_path = argv[++i];
         else if (a == "--build-cache")                    build_cache = true;
+        else if (a == "--tokenizer-info")                 tokenizer_info = true;
         else if (a == "--native")                         native_mode = true;
         else if (a == "--chat")                           chat_mode = true;
         else if (a == "--json-chat")                      { json_chat = true; chat_mode = true; }
@@ -514,6 +517,45 @@ int main(int argc, char **argv) try {
     GgufModelFile gguf;
     gguf.open_and_parse(model_path);
     const double t_parse = Qwen4MoeRuntime::now_ms() - t0;
+
+    if (tokenizer_info) {
+        const auto d = gguf.token_diagnostics();
+        std::printf("=== TOKENIZER INFO (%s) ===\n", model_path.c_str());
+        std::printf("  vocab entries        : %zu\n", gguf.vocab.size());
+        std::printf("  distinct token strings: %zu\n", gguf.token_to_id.size());
+        std::printf("  merge rules          : %zu total, %zu usable (%zu bad side, %zu bad result)\n",
+                    d.merges_total, d.merges_usable, d.merges_bad_side, d.merges_bad_result);
+        std::printf("  special tags present : %zu/%zu\n", d.specials_active, d.specials_declared);
+        std::printf("  bytes without a token: %zu\n", d.bytes_without_token);
+        const char *probes[] = {
+            "The quick brown fox jumps over the lazy dog.",
+            "You are a maintenance engineer. Explain in five numbered steps how to torque the cylinder head",
+            "<|im_start|>user\n",
+            "Zażółć gęślą jaźń. ŁÓDŹ 2026.",
+            "  double  spaces and\ttabs\n",
+        };
+        int roundtrip_bad = 0;
+        for (const char *pr : probes) {
+            const std::string text(pr);
+            const auto ids = gguf.encode(text);
+            std::string back;
+            for (int32_t id : ids) {
+                // The byte-level alphabet maps bytes to printable symbols; decode_token reverses that.
+                back += gguf.decode_token(id);
+            }
+            const bool rt_ok = (back == text);
+            if (!rt_ok) ++roundtrip_bad;
+            const double cpt = ids.empty() ? 0.0 : static_cast<double>(text.size()) / static_cast<double>(ids.size());
+            std::printf("  << %s >>\n    -> %zu token(s), %.2f chars/token, ids[0..7]:", text.c_str(), ids.size(), cpt);
+            for (std::size_t i = 0; i < ids.size() && i < 8; ++i) std::printf(" %d", static_cast<int>(ids[i]));
+            std::printf(" | roundtrip %s\n", rt_ok ? "ok" : "MISMATCH");
+        }
+        std::printf("  verdict: %s\n",
+                    (d.merges_usable == 0 && !gguf.vocab.empty())
+                        ? "NO MERGES - every byte becomes its own token (tokenizer metadata incomplete?)"
+                        : (roundtrip_bad ? "roundtrip mismatch - inspect decode_token" : "tokenizer looks consistent"));
+        return 0;
+    }
 
     if (build_cache) {
         Qwen4MoeRuntime::build_cache_from_gguf(gguf, engram_path, cache_path, 0.80f, std::max(threads, 4),
@@ -829,6 +871,20 @@ int main(int argc, char **argv) try {
     }
     const double t_load = Qwen4MoeRuntime::now_ms() - t0;
 
+    // The banner used to hardcode "6L A2-8L + 34L HYBRID_25B" even for a cache built with
+    // --expert-fmt a2_8l. Report what the header says instead of what the default build does.
+    auto cache_layout_desc = [&]() -> std::string {
+        if (native_mode || rt.cache.hdr.version < 2) return std::string();
+        int n_a28 = 0, n_h25 = 0;
+        for (int l = 0; l < Qwen4MoeRuntime::N_LAYERS; ++l) {
+            if (rt.cache.layer_is_a2_8l(l)) ++n_a28; else ++n_h25;
+        }
+        char buf[96];
+        if (n_h25 == 0) std::snprintf(buf, sizeof(buf), "%dL A2-8L (safe)", n_a28);
+        else if (n_a28 == 0) std::snprintf(buf, sizeof(buf), "%dL HYBRID_25B", n_h25);
+        else std::snprintf(buf, sizeof(buf), "%dL A2-8L edges + %dL HYBRID_25B", n_a28, n_h25);
+        return std::string(buf);
+    };
     const bool use_ansi = chat_mode && !json_chat && (::isatty(STDOUT_FILENO) != 0);
     const n100_tui::Palette pal = n100_tui::Palette::create(use_ansi);
 
@@ -884,10 +940,12 @@ int main(int argc, char **argv) try {
         std::fflush(stdout);
     } else {
         std::printf("====================================================================================================\n");
-        std::printf("QWEN4-35B-A3B (57B Total w/ Engram) ON INTEL N100 | Mode: %s\n",
-                    native_mode ? "NATIVE GGUF"
-                                : (rt.cache.hdr.version >= 2 ? "SSD CACHE v2 TIERED (6L A2-8L edges + 34L HYBRID_25B, SQ a=0.80)"
-                                                             : "SSD CACHE v1 HYBRID_25B (SmoothQuant a=0.80 + FWHT-256)"));
+        const std::string mode_str =
+            native_mode ? std::string("NATIVE GGUF")
+                        : (rt.cache.hdr.version >= 2
+                               ? "SSD CACHE v2 TIERED (" + cache_layout_desc() + ", SQ a=0.80)"
+                               : std::string("SSD CACHE v1 HYBRID_25B (SmoothQuant a=0.80 + FWHT-256)"));
+        std::printf("QWEN4-35B-A3B (57B Total w/ Engram) ON INTEL N100 | Mode: %s\n", mode_str.c_str());
         std::printf("  Startup: %.2f s (GGUF %.2f s + load %.2f s) | VmRSS: %.1f MiB | Threads: %d\n",
                     t_load / 1e3, t_parse / 1e3, (t_load - t_parse) / 1e3, read_vmrss_mib(), threads);
         std::printf("  Engram 20.5B N-Gram: %s (%s, 0 B RAM!) | 4-Branch HC: %s\n",
@@ -944,9 +1002,10 @@ int main(int argc, char **argv) try {
         }
         std::fprintf(stderr, "[LOGIT-DUMP] top-%d logits per committed token -> %s\n", g_jsonl_topn,
                      g_jsonl_path.c_str());
-        if (use_mtp || use_batch_prefill) {
-            std::fprintf(stderr, "[LOGIT-DUMP] note: MTP/speculative sampling is on; only committed tokens are "
-                                 "dumped. Use --no-mtp --temp 0 for a gate run that matches a reference dump.\n");
+        if (use_mtp || use_suffix_spec) {
+            std::fprintf(stderr, "[LOGIT-DUMP] note: speculative decoding is on (MTP or SAM-First), so accepted "
+                                 "draft tokens have no sampler record. Use --no-mtp --no-suffix --temp 0 for a "
+                                 "dump that lines up position by position with a reference run.\n");
         }
     }
     const int32_t think_end_id = gguf.token_to_id.count("</think>") ? gguf.token_to_id.at("</think>") : -1;

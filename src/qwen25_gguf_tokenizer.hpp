@@ -164,12 +164,16 @@ public:
 
         // tokenizer.ggml.tokens and tokenizer.ggml.merges are both parsed above: derive the
         // integer-keyed fast path now and surface any inconsistency once, on stderr.
+        // Files without tokenizer metadata (the Engram GGUF, for instance) are not an error: they are
+        // never used for encoding, so stay silent about them. That is what made this line show
+        // "0/0 merges, 0/5 specials" on every run before.
         ensure_fast_tables();
-        if (diag_.merges_bad_side || diag_.merges_bad_result || diag_.specials_active < diag_.specials_declared) {
+        if (!token_to_id.empty() &&
+            (diag_.merges_bad_side || diag_.merges_bad_result || diag_.merges_usable < diag_.merges_total)) {
             std::fprintf(stderr,
-                         "[TOKENIZER] inconsistent vocab/merge table: %zu/%zu merges usable, "
+                         "[TOKENIZER] inconsistent vocab/merge table: %zu tokens, %zu/%zu merges usable, "
                          "%zu bad side, %zu bad result, %zu/%zu specials present\n",
-                         diag_.merges_usable, diag_.merges_total, diag_.merges_bad_side,
+                         token_to_id.size(), diag_.merges_usable, diag_.merges_total, diag_.merges_bad_side,
                          diag_.merges_bad_result, diag_.specials_active, diag_.specials_declared);
         }
 
