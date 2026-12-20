@@ -6,6 +6,7 @@
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
+#include "logit_dump_jsonl.hpp"
 #include "user_engram_doc_extract.hpp"
 #include "user_engram_ingest_v2.hpp"
 #include "user_engram_kb_ops.hpp"
@@ -143,6 +144,23 @@ static float g_freq_penalty = 0.0f;
 static std::vector<std::string> g_dbg_vocab;   // filled once from the GGUF tokenizer
 // g_dump_top_k: print the N best candidates (+ EOS rank) for every sampler call.
 static int g_dump_top_k = 0;
+
+// --dump-logits-jsonl (DEE-101b): machine-readable top-N logits per committed token, in the schema
+// tools/quality_eval.py reads: {"pos":int,"next_id":int,"topk":[[id,logit],...]}.
+static std::string g_jsonl_path;
+static std::FILE *g_jsonl_fp = nullptr;
+static int g_jsonl_topn = 20;
+static long g_jsonl_pos = 0;
+// True only around the sampler calls that commit a token to the output stream; MTP draft/verify
+// calls sample on speculative logits and must not appear in the dump.
+static bool g_jsonl_primary = false;
+
+// --replay-tokens (Gate G1): a fixed token sequence is consumed instead of sampling, one logit dump
+// per step *before* the forced token is appended. Two engines replayed on the same sequence are
+// compared on identical prefixes, which is the only way a per-position logit comparison means
+// anything (free-running generation diverges after the first differing token).
+static std::vector<int32_t> g_replay_toks;
+static bool g_no_sysprompt_cache = false;
 static int32_t g_im_end_id_dbg = -1;
 
 static void build_top_kp_dist(
@@ -201,6 +219,17 @@ static float lookup_prob(const std::vector<std::pair<int32_t, float>> &dist, int
 // logit of EOS. This is the only way to tell a *sampling* loop from a *model-state* loop
 // (and to see whether the 1-bit lm_head sieve dropped EOS/`<|im_end|>` out of the
 // candidate set, which makes EOS literally unreachable at that step).
+// One JSONL record per committed token. Raw model logits (no temperature, no penalties) so the
+// numbers are comparable with a reference engine's logits at the same position.
+static void dump_logits_jsonl(const float *logits, int V, int32_t chosen) {
+    if (!g_jsonl_fp) return;
+    if (!write_logit_record(g_jsonl_fp, g_jsonl_pos++, chosen, logits, V, g_jsonl_topn)) {
+        std::fprintf(stderr, "[LOGIT-DUMP] write failed, closing the dump\n");
+        std::fclose(g_jsonl_fp);
+        g_jsonl_fp = nullptr;
+    }
+}
+
 static void dump_top_k_dbg(const float *logits, int V, const std::vector<int32_t> &recent_toks) {
     const auto &vocab = g_dbg_vocab;
     std::vector<std::pair<float, int32_t>> cand;
@@ -234,12 +263,12 @@ static int32_t sample_token(
     float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks, std::mt19937 &rng) {
     if (g_dump_top_k > 0) dump_top_k_dbg(logits, V, recent_toks);
     const bool use_pen = !recent_toks.empty() && (repeat_penalty > 1.0001f || presence_penalty > 1e-4f);
+    int32_t chosen = 0;
     if (temp <= 1e-4f && !use_pen) {
         int32_t best = 0; float bv = logits[0];
         for (int i = 1; i < V; ++i) { if (logits[i] > bv) { bv = logits[i]; best = i; } }
-        return best;
-    }
-    if (temp <= 1e-4f) {
+        chosen = best;
+    } else if (temp <= 1e-4f) {
         std::unordered_map<int32_t, int> seen;
         seen.reserve(recent_toks.size() * 2);
         for (int32_t rt : recent_toks) seen[rt]++;
@@ -254,11 +283,26 @@ static int32_t sample_token(
             }
             if (v > bv) { bv = v; best = i; }
         }
-        return best;
+        chosen = best;
+    } else {
+        std::vector<std::pair<int32_t, float>> dist;
+        build_top_kp_dist(logits, V, temp, top_k, top_p, repeat_penalty, presence_penalty, recent_toks, dist);
+        chosen = sample_from_dist(dist, rng);
     }
-    std::vector<std::pair<int32_t, float>> dist;
-    build_top_kp_dist(logits, V, temp, top_k, top_p, repeat_penalty, presence_penalty, recent_toks, dist);
-    return sample_from_dist(dist, rng);
+    if (g_jsonl_fp && g_jsonl_primary) dump_logits_jsonl(logits, V, chosen);
+    return chosen;
+}
+
+// Wrapper for the sampler calls that actually commit an output token (the MTP draft/verify calls
+// keep using sample_token directly, so speculative logits never reach the dump).
+static int32_t sample_primary(
+    const float *logits, int V, float temp, int top_k, float top_p,
+    float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks, std::mt19937 &rng) {
+    const bool prev = g_jsonl_primary;
+    g_jsonl_primary = true;
+    const int32_t t = sample_token(logits, V, temp, top_k, top_p, repeat_penalty, presence_penalty, recent_toks, rng);
+    g_jsonl_primary = prev;
+    return t;
 }
 
 static bool load_document_text_file(const std::string &path, std::string &out,
@@ -330,6 +374,12 @@ int main(int argc, char **argv) try {
             "  --frequency-penalty <F>  Count-based penalty, llama.cpp style (default 0.0; 0.3-0.6 tames repetition loops)\n"
             "  --sieve-k <N>         Exact lm_head candidates after the 1-bit sieve (default 1024; use 250000 to disable truncation)\n"
             "  --dump-top-k <N>      Print the sampler's top-N candidates + EOS rank every step (debug)\n"
+            "  --dump-logits-jsonl <path>  Write per-token top-N logits as JSONL (schema of tools/quality_eval.py)\n"
+            "  --dump-logits-topn <N>      Depth of that dump (default 20)\n"
+            "  --tokenizer-info      Print vocab/merge/special-tag counts and encode probes, then exit\n"
+            "  --replay-tokens <path> Teacher forcing: consume whitespace-separated token ids (Gate G1)\n"
+            "  --no-sysprompt-cache  Do not reuse the persisted system-prompt KV state (deterministic prefix)\n"
+            "  --expert-fmt <mode>   Cache build only: auto (default, edges A2-8L) | a2_8l (all 40 layers) | hybrid (all HYBRID)\n"
             "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
             argv[0]);
         return help ? 0 : 1;
@@ -370,6 +420,8 @@ int main(int argc, char **argv) try {
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
     int sieve_k_arg = 0;
+    bool tokenizer_info = false;
+    int expert_fmt_mode = 0;   // 0 = auto (current policy), 1 = a2_8l (all layers), 2 = hybrid (all layers)
     int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
 
@@ -378,6 +430,17 @@ int main(int argc, char **argv) try {
         if      (a == "--engram" && i + 1 < argc)         engram_path = argv[++i];
         else if (a == "--cache" && i + 1 < argc)          cache_path = argv[++i];
         else if (a == "--build-cache")                    build_cache = true;
+        else if (a == "--tokenizer-info")                 tokenizer_info = true;
+        else if (a == "--no-sysprompt-cache")             g_no_sysprompt_cache = true;
+        else if (a == "--replay-tokens" && i + 1 < argc) {
+            const std::string rp = argv[++i];
+            std::ifstream rf(rp);
+            if (!rf) { std::fprintf(stderr, "[ERROR] cannot read --replay-tokens file: %s\n", rp.c_str()); return 1; }
+            g_replay_toks.clear();
+            long long v = 0;
+            while (rf >> v) g_replay_toks.push_back(static_cast<int32_t>(v));
+            if (g_replay_toks.empty()) { std::fprintf(stderr, "[ERROR] --replay-tokens file is empty: %s\n", rp.c_str()); return 1; }
+        }
         else if (a == "--native")                         native_mode = true;
         else if (a == "--chat")                           chat_mode = true;
         else if (a == "--json-chat")                      { json_chat = true; chat_mode = true; }
@@ -443,6 +506,15 @@ int main(int argc, char **argv) try {
         else if (a == "--sieve-k" && i + 1 < argc)        sieve_k_arg = std::max(64, std::atoi(argv[++i]));
         else if (a == "--frequency-penalty" && i + 1 < argc) g_freq_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 3.0f);
         else if (a == "--dump-top-k" && i + 1 < argc)     g_dump_top_k = std::clamp(std::atoi(argv[++i]), 0, 50);
+        else if (a == "--dump-logits-jsonl" && i + 1 < argc) g_jsonl_path = argv[++i];
+        else if (a == "--dump-logits-topn" && i + 1 < argc)  g_jsonl_topn = std::clamp(std::atoi(argv[++i]), 1, 64);
+        else if (a == "--expert-fmt" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (v == "auto") expert_fmt_mode = 0;
+            else if (v == "a2_8l") expert_fmt_mode = 1;
+            else if (v == "hybrid") expert_fmt_mode = 2;
+            else { std::fprintf(stderr, "[ERROR] --expert-fmt must be auto|a2_8l|hybrid\n"); return 1; }
+        }
         else if (a == "--repeat-penalty" && i + 1 < argc) { repeat_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.5f, 4.0f); rp_set = true; }
         else if (a == "--presence-penalty" && i + 1 < argc) { presence_penalty = static_cast<float>(std::atof(argv[++i])); pres_set = true; }
     }
@@ -465,8 +537,48 @@ int main(int argc, char **argv) try {
     gguf.open_and_parse(model_path);
     const double t_parse = Qwen4MoeRuntime::now_ms() - t0;
 
+    if (tokenizer_info) {
+        const auto d = gguf.token_diagnostics();
+        std::printf("=== TOKENIZER INFO (%s) ===\n", model_path.c_str());
+        std::printf("  vocab entries        : %zu\n", gguf.vocab.size());
+        std::printf("  distinct token strings: %zu\n", gguf.token_to_id.size());
+        std::printf("  merge rules          : %zu total, %zu usable (%zu bad side, %zu bad result)\n",
+                    d.merges_total, d.merges_usable, d.merges_bad_side, d.merges_bad_result);
+        std::printf("  special tags present : %zu/%zu\n", d.specials_active, d.specials_declared);
+        std::printf("  bytes without a token: %zu\n", d.bytes_without_token);
+        const char *probes[] = {
+            "The quick brown fox jumps over the lazy dog.",
+            "You are a maintenance engineer. Explain in five numbered steps how to torque the cylinder head",
+            "<|im_start|>user\n",
+            "Zażółć gęślą jaźń. ŁÓDŹ 2026.",
+            "  double  spaces and\ttabs\n",
+        };
+        int roundtrip_bad = 0;
+        for (const char *pr : probes) {
+            const std::string text(pr);
+            const auto ids = gguf.encode(text);
+            std::string back;
+            for (int32_t id : ids) {
+                // The byte-level alphabet maps bytes to printable symbols; decode_token reverses that.
+                back += gguf.decode_token(id);
+            }
+            const bool rt_ok = (back == text);
+            if (!rt_ok) ++roundtrip_bad;
+            const double cpt = ids.empty() ? 0.0 : static_cast<double>(text.size()) / static_cast<double>(ids.size());
+            std::printf("  << %s >>\n    -> %zu token(s), %.2f chars/token, ids[0..7]:", text.c_str(), ids.size(), cpt);
+            for (std::size_t i = 0; i < ids.size() && i < 8; ++i) std::printf(" %d", static_cast<int>(ids[i]));
+            std::printf(" | roundtrip %s\n", rt_ok ? "ok" : "MISMATCH");
+        }
+        std::printf("  verdict: %s\n",
+                    (d.merges_usable == 0 && !gguf.vocab.empty())
+                        ? "NO MERGES - every byte becomes its own token (tokenizer metadata incomplete?)"
+                        : (roundtrip_bad ? "roundtrip mismatch - inspect decode_token" : "tokenizer looks consistent"));
+        return 0;
+    }
+
     if (build_cache) {
-        Qwen4MoeRuntime::build_cache_from_gguf(gguf, engram_path, cache_path, 0.80f, std::max(threads, 4));
+        Qwen4MoeRuntime::build_cache_from_gguf(gguf, engram_path, cache_path, 0.80f, std::max(threads, 4),
+                                               expert_fmt_mode);
         return 0;
     }
 
@@ -778,6 +890,20 @@ int main(int argc, char **argv) try {
     }
     const double t_load = Qwen4MoeRuntime::now_ms() - t0;
 
+    // The banner used to hardcode "6L A2-8L + 34L HYBRID_25B" even for a cache built with
+    // --expert-fmt a2_8l. Report what the header says instead of what the default build does.
+    auto cache_layout_desc = [&]() -> std::string {
+        if (native_mode || rt.cache.hdr.version < 2) return std::string();
+        int n_a28 = 0, n_h25 = 0;
+        for (int l = 0; l < Qwen4MoeRuntime::N_LAYERS; ++l) {
+            if (rt.cache.layer_is_a2_8l(l)) ++n_a28; else ++n_h25;
+        }
+        char buf[96];
+        if (n_h25 == 0) std::snprintf(buf, sizeof(buf), "%dL A2-8L (safe)", n_a28);
+        else if (n_a28 == 0) std::snprintf(buf, sizeof(buf), "%dL HYBRID_25B", n_h25);
+        else std::snprintf(buf, sizeof(buf), "%dL A2-8L edges + %dL HYBRID_25B", n_a28, n_h25);
+        return std::string(buf);
+    };
     const bool use_ansi = chat_mode && !json_chat && (::isatty(STDOUT_FILENO) != 0);
     const n100_tui::Palette pal = n100_tui::Palette::create(use_ansi);
 
@@ -833,10 +959,12 @@ int main(int argc, char **argv) try {
         std::fflush(stdout);
     } else {
         std::printf("====================================================================================================\n");
-        std::printf("QWEN4-35B-A3B (57B Total w/ Engram) ON INTEL N100 | Mode: %s\n",
-                    native_mode ? "NATIVE GGUF"
-                                : (rt.cache.hdr.version >= 2 ? "SSD CACHE v2 TIERED (6L A2-8L edges + 34L HYBRID_25B, SQ a=0.80)"
-                                                             : "SSD CACHE v1 HYBRID_25B (SmoothQuant a=0.80 + FWHT-256)"));
+        const std::string mode_str =
+            native_mode ? std::string("NATIVE GGUF")
+                        : (rt.cache.hdr.version >= 2
+                               ? "SSD CACHE v2 TIERED (" + cache_layout_desc() + ", SQ a=0.80)"
+                               : std::string("SSD CACHE v1 HYBRID_25B (SmoothQuant a=0.80 + FWHT-256)"));
+        std::printf("QWEN4-35B-A3B (57B Total w/ Engram) ON INTEL N100 | Mode: %s\n", mode_str.c_str());
         std::printf("  Startup: %.2f s (GGUF %.2f s + load %.2f s) | VmRSS: %.1f MiB | Threads: %d\n",
                     t_load / 1e3, t_parse / 1e3, (t_load - t_parse) / 1e3, read_vmrss_mib(), threads);
         std::printf("  Engram 20.5B N-Gram: %s (%s, 0 B RAM!) | 4-Branch HC: %s\n",
@@ -885,6 +1013,20 @@ int main(int argc, char **argv) try {
     const int32_t im_end_id = gguf.token_to_id.count("<|im_end|>") ? gguf.token_to_id.at("<|im_end|>") : gguf.eos_id;
     g_im_end_id_dbg = im_end_id;
     if (g_dump_top_k > 0) g_dbg_vocab = gguf.vocab;
+    if (!g_jsonl_path.empty()) {
+        g_jsonl_fp = std::fopen(g_jsonl_path.c_str(), "w");
+        if (!g_jsonl_fp) {
+            std::fprintf(stderr, "[LOGIT-DUMP] cannot open '%s' for writing\n", g_jsonl_path.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[LOGIT-DUMP] top-%d logits per committed token -> %s\n", g_jsonl_topn,
+                     g_jsonl_path.c_str());
+        if (use_mtp || use_suffix_spec) {
+            std::fprintf(stderr, "[LOGIT-DUMP] note: speculative decoding is on (MTP or SAM-First), so accepted "
+                                 "draft tokens have no sampler record. Use --no-mtp --no-suffix --temp 0 for a "
+                                 "dump that lines up position by position with a reference run.\n");
+        }
+    }
     const int32_t think_end_id = gguf.token_to_id.count("</think>") ? gguf.token_to_id.at("</think>") : -1;
     std::mt19937 rng(42);
 
@@ -975,6 +1117,32 @@ int main(int argc, char **argv) try {
         const double pref_ms = prefill_already_done ? prefill_done_ms : (Qwen4MoeRuntime::now_ms() - tp0);
         if (on_after_prefill) on_after_prefill();
 
+        // Teacher-forced replay: consume a fixed token sequence, dumping the logits of every step
+        // before its forced token is appended. No sampling happens, so the trajectory is identical
+        // to the run that produced the sequence and logits line up position by position.
+        if (!g_replay_toks.empty()) {
+            const std::size_t n_rep = g_replay_toks.size();
+            std::fprintf(stderr, "[REPLAY] teacher forcing %zu tokens from position %d\n", n_rep, pos);
+            const double tr0 = Qwen4MoeRuntime::now_ms();
+            std::size_t done = 0;
+            for (std::size_t i = 0; i < n_rep && pos < max_seq - 1; ++i) {
+                const int32_t forced = g_replay_toks[i];
+                if (g_jsonl_fp) {
+                    const bool prev = g_jsonl_primary;
+                    g_jsonl_primary = true;
+                    dump_logits_jsonl(rt.logits.data(), rt.vocab_size, forced);
+                    g_jsonl_primary = prev;
+                }
+                ++done;
+                if (i + 1 < n_rep) rt.forward_token(forced, pos++, true);
+            }
+            const double el = Qwen4MoeRuntime::now_ms() - tr0;
+            std::fprintf(stderr, "[REPLAY] %zu/%zu forced steps in %.1f s (%.2f tok/s), %ld logit records\n",
+                         done, n_rep, el / 1e3, 1000.0 * static_cast<double>(done) / std::max(el, 1.0), g_jsonl_pos);
+            g_in_gen = 0;
+            return;
+        }
+
         std::vector<double> step_ms_per_tok;
         double sum_dense = 0, sum_hc = 0, sum_ple = 0, sum_moe = 0, sum_io = 0, sum_lm = 0, sum_mtp = 0;
         double sum_d_prep = 0, sum_d_gemm = 0, sum_d_conv = 0, sum_d_rec = 0, sum_d_qsa = 0;
@@ -1049,7 +1217,7 @@ int main(int argc, char **argv) try {
             last_answer_text += piece;
         };
 
-        int32_t next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+        int32_t next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
         int gen = 0;
         const int eff_think_budget = (last_ue_inj.num_chunks > 0 && ue_think_budget > 0)
                                          ? (think_budget > 0 ? std::min(think_budget, ue_think_budget) : ue_think_budget)
@@ -1096,10 +1264,10 @@ int main(int argc, char **argv) try {
                         next_tok = forced_think_close_seq[forced_close_idx++];
                     } else {
                         forced_close_active = false;
-                        next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                        next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     }
                 } else {
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                 }
             }
         } else {
@@ -1198,10 +1366,10 @@ int main(int argc, char **argv) try {
                             next_tok = forced_think_close_seq[forced_close_idx++];
                         } else {
                             forced_close_active = false;
-                            next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                            next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                         }
                     } else {
-                        next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                        next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     }
                     continue;
                 }
@@ -1356,7 +1524,7 @@ int main(int argc, char **argv) try {
                     sum_moe += st.moe_cpu_ms; sum_io += st.io_wait_ms; sum_lm += st.lm_head_ms;
                     tot_hits += st.hot_expert_hits; tot_cold += st.cold_expert_reads;
                     tot_active_exp += st.active_experts; tot_trunk_toks += 1;
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     continue;
                 }
 
@@ -1443,7 +1611,7 @@ int main(int argc, char **argv) try {
 
                 if (n_acc == B_verify - 1 && !hit_budget) {
                     // JACKPOT: ALL B_verify-1 candidates accepted -> sample bonus token from last trunk logits!
-                    next_after = sample_token(rt.batch_logits[B_verify - 1].data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_after = sample_primary(rt.batch_logits[B_verify - 1].data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                 }
 
                 pos += (n_acc + 1);
@@ -1996,6 +2164,7 @@ int main(int argc, char **argv) try {
     // Persistent NVMe cache for system_prompt prefix (~20 ms load instead of ~7-9 s prefill on every start / /reset)
     auto load_or_build_sysprompt_cache = [&](int &pos_ref, bool &sys_primed_ref, bool quiet) -> bool {
         sys_primed_ref = false;
+        if (g_no_sysprompt_cache) return false;   // deterministic prefix for a logit comparison
         if (system_prompt.empty() || native_mode) return false;
         const std::string sys_prefix = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
         const std::vector<int32_t> sys_toks = gguf.encode(sys_prefix);
