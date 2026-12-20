@@ -39,6 +39,13 @@ target_include_directories(dynamic_engram_tokenizer_ids PRIVATE src tests)
 target_compile_options(dynamic_engram_tokenizer_ids PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(dynamic_engram_tokenizer_ids PRIVATE pthread)
 
+add_executable(dynamic_engram_tokenizer_bench
+    tools/tokenizer_bench.cpp
+)
+target_include_directories(dynamic_engram_tokenizer_bench PRIVATE src tests)
+target_compile_options(dynamic_engram_tokenizer_bench PRIVATE ${GRACEMONT_FLAGS})
+target_link_libraries(dynamic_engram_tokenizer_bench PRIVATE pthread)
+
 add_executable(io_engine_stress_test
     tests/io_engine_stress.cpp
 )

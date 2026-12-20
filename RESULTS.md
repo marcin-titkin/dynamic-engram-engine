@@ -79,6 +79,31 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
 - **Status:** MEASURED (2026-12-20, this branch)
 - **Meaning:** the "format + algebra" layers lose no precision; the whole quality cost sits in weight quantisation (R-11), not in the kernel.
 
+## R-13 · Tokenizer throughput (DEE-113)
+- **Value:** 4 MiB synthetic corpus, 2 066 404 tokens (2.03 chars/token), six runs on 2 vCPU
+  - reference string-keyed encoder: **1.26–1.57 s** — 2.5–3.2 MiB/s, 0.61–0.76 µs/token
+  - current encoder, cold piece cache: **183–223 ms** — **6.1–7.3×**, 0.09–0.11 µs/token
+  - current encoder, warm piece cache: **70–85 ms** — **16.0–19.4×**, 0.034–0.041 µs/token
+  - 1 MiB corpus: 405 ms → 145 ms cold (2.8×) / 16 ms warm (24.7×)
+  - token IDs **identical** in every run (`identical=yes`)
+  - spread between runs is up to ~20 % on a shared 2-vCPU sandbox; read the ratio, not the last digit
+- **Status:** MEASURED (2026-12-20, branch `feat/tokenizer-fast-path`)
+- **Commands:** `./build/dynamic_engram_tokenizer_bench 4.0`, `ctest -R tokenizer_ids`
+- **What changed:** merge rules resolved once at load into `(left_id << 32) | right_id`
+  keys; symbols carried as int32 ids instead of `std::string`; bounded per-encoder
+  pretoken cache (65 536 entries); special tags located with one lazily advanced cursor
+  per tag instead of five `text.find()` rescans per segment.
+- **Caveat:** the benchmark builds a synthetic byte-level BPE (144 573 tokens /
+  144 312 merges) shaped like a real one and a Zipf corpus, because the real GGUF is
+  23 GB and this sandbox cannot hold it. Absolute MiB/s is device- and text-dependent;
+  the ratio and the ID-identity are what transfer. Tokenisation is **not** on the
+  interactive critical path: a 2048-token prompt costs ~1.4 ms before and ~0.06 ms
+  after, against 87 ms per generated token. The win matters for bulk ingest.
+- **Defects fixed in the same change:** an absent special tag is no longer consumed
+  and dropped (`<think>abc` lost 7 bytes, now 0); a merge whose result has no vocab
+  entry keeps its children instead of emitting nothing for the whole pretoken;
+  `token_diagnostics()` plus one stderr line at load report an inconsistent table.
+
 ---
 
 ## What is deliberately absent

@@ -51,6 +51,7 @@ The entire gain **comes from bit-width, not from kernels**: trunk at 3.06 bpw, e
 | K7 | Startup | 12.2 s | ≤ 15 s | banner | no |
 | K8 | Kernel numeric tests | **8/8 PASS (new)** | must stay green | `ctest` | yes |
 | K9 | Cache integrity | none | `--verify-cache` + checksum | CLI | yes (nightly) |
+| K10 | Tokenizer ingest, 4 MiB doc (cold cache) | 183–223 ms (was 1.26–1.57 s) | ≥ 5× vs the reference encoder, IDs identical | `dynamic_engram_tokenizer_bench` | yes (`ctest -R tokenizer_ids`) |
 
 Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity is a negative-value product.
 
@@ -58,6 +59,7 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 
 - [ ] **DEE-101** — quality harness; K1–K3 measured and written into `RESULTS.md` with the command and the commit hash.
 - [x] **DEE-102** — kernel numeric tests for A2-4L/A2-8L in `ctest` (8 assertions, no model file needed).
+- [x] **DEE-113** — tokenizer fast path (integer merge keys, bounded pretoken cache, single-pass special scan); differential ID test in `ctest`; two silent-data-loss defects fixed.
 - [x] **DEE-103** — `--profile-dense` no longer reports zeros in `PURE_AR`; no measurement means an explicit message.
 - [x] **DEE-104** — a single source of truth for numbers (`RESULTS.md`); the README↔BENCHMARK contradiction is removed.
 - [ ] **DEE-105** — MoE: row-block flattening, K5 ≥ 15 GB/s, with an equivalence test.
@@ -74,6 +76,7 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 | DEE-102 | kernel numeric tests | `ctest` green; GEMV vs reference < 1e-4; SNR inside the expected window |
 | DEE-103 | `--profile-dense` fix | sub-stages measured in `PURE_AR`; missing data reported on stderr |
 | DEE-104 | `RESULTS.md` + README/BENCHMARK corrections | every figure has a status and a source; no contradictions |
+| DEE-113 | tokenizer fast path + differential ID test (added 2026-12-20) | `ctest -R tokenizer_ids` green; ≥ 5× on a 4 MiB document with identical IDs; absent special tag and missing merge result no longer drop text |
 
 ### Next (two weeks)
 | ID | Goal | Acceptance |
