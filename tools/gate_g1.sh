@@ -23,9 +23,13 @@
 #
 # Exit codes: 0 = keep, 2 = safe-cache-only, 3 = narrow the claims, 1 = the run itself failed.
 #
-# Determinism: the engine runs with --no-mtp --no-suffix (sequential B=1, one sampler call per
-# committed token - the only way a top-k dump can line up position by position) and with
-# --ue-inject-chunks 0 (no user-engram context injection, whose state changes between runs).
+# Why teacher forcing: two engines generating freely at temp 0 diverge after the first differing
+# token, and from that point every later position compares logits over *different prefixes* - the
+# numbers look catastrophic but measure nothing. So the native run freely generates N tokens, its
+# token sequence becomes a replay script, and each cache configuration is re-run as teacher forcing
+# over that exact sequence. Only then are the dumps aligned position for position.
+# Everything runs with --no-mtp --no-suffix (sequential decode), --ue-inject-chunks 0 (no user-engram
+# context injection, whose state changes between runs) and --no-sysprompt-cache (identical prefix).
 
 set -euo pipefail
 
@@ -111,21 +115,45 @@ if [[ $COMPARE_ONLY -eq 0 && $REUSE_DUMPS -eq 0 ]]; then
 fi
 
 # ------------------------------------------------------------------ 2. dumps
+# --no-igpu keeps prefill on the same CPU path as the native reference: otherwise the comparison
+# would mix "cache quantisation" with "iGPU DP4A prefill precision" in one number.
+DETERMINISTIC=(--no-mtp --no-suffix --ue-inject-chunks 0 --no-sysprompt-cache --no-igpu)
+
 if [[ $COMPARE_ONLY -eq 0 && $REUSE_DUMPS -eq 0 ]]; then
     for p in "${PROMPTS[@]}"; do
         pf="$(write_prompt "$p")"
-        for cfg in native cache_hybrid cache_safe; do
+
+        # 1) reference: free generation on the native GGUF, temp 0
+        out="$WORK/native_${p}.jsonl"
+        echo "== native / $p -> $out"
+        "$CLI" "$MODEL" --engram "$ENGRAM" --native --prompt-file "$pf" --gen "$GEN" --temp 0 \
+            --threads "$THREADS" --dump-logits-jsonl "$out" --dump-logits-topn "$TOPN" "${DETERMINISTIC[@]}" \
+            > "$WORK/native_${p}.run.log" 2>&1 \
+            || { echo "run failed, see $WORK/native_${p}.run.log" >&2; exit 1; }
+        echo "   $(wc -l < "$out") records"
+
+        # 2) the reference token sequence becomes the replay script
+        replay="$WORK/replay_${p}.txt"
+        python3 - "$out" "$replay" <<'PYREPLAY'
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+ids = []
+for line in open(src, encoding="utf-8"):
+    line = line.strip()
+    if line:
+        ids.append(int(json.loads(line)["next_id"]))
+open(dst, "w", encoding="utf-8").write(" ".join(str(i) for i in ids) + "\n")
+print(f"   replay script: {len(ids)} tokens")
+PYREPLAY
+
+        # 3) both caches replay that exact sequence
+        for cfg in cache_hybrid cache_safe; do
             out="$WORK/${cfg}_${p}.jsonl"
-            echo "== $cfg / $p -> $out"
-            args=(--prompt-file "$pf" --gen "$GEN" --temp 0 --threads "$THREADS"
-                  --dump-logits-jsonl "$out" --dump-logits-topn "$TOPN")
-            case "$cfg" in
-                native)       args+=(--native) ;;
-                cache_hybrid) args+=(--cache "$CACHE_HYBRID") ;;
-                cache_safe)   args+=(--cache "$CACHE_SAFE") ;;
-            esac
-            # Deterministic sequential decode: no speculation, no user-engram context injection.
-            "$CLI" "$MODEL" --engram "$ENGRAM" "${args[@]}" --no-mtp --no-suffix --ue-inject-chunks 0 \
+            echo "== $cfg / $p (replay) -> $out"
+            cache_path="$CACHE_HYBRID"; [[ "$cfg" == "cache_safe" ]] && cache_path="$CACHE_SAFE"
+            "$CLI" "$MODEL" --engram "$ENGRAM" --cache "$cache_path" --prompt-file "$pf" \
+                --replay-tokens "$replay" --temp 0 --threads "$THREADS" \
+                --dump-logits-jsonl "$out" --dump-logits-topn "$TOPN" "${DETERMINISTIC[@]}" \
                 > "$WORK/${cfg}_${p}.run.log" 2>&1 \
                 || { echo "run failed, see $WORK/${cfg}_${p}.run.log" >&2; exit 1; }
             echo "   $(wc -l < "$out") records"
@@ -135,7 +163,7 @@ fi
 
 # ------------------------------------------------------------------ 3. compare + verdict
 echo
-echo "== Gate G1: cache vs the engine's own native path (temp 0, $GEN tokens, top-$TOPN) =="
+echo "== Gate G1: cache vs native, teacher-forced on the native token sequence (temp 0, top-$TOPN) =="
 
 metrics_dir="$WORK/metrics"
 mkdir -p "$metrics_dir"

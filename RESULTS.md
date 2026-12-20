@@ -111,6 +111,14 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
   reference-safe all-A2-8L cache (+~2.3 GiB) while `--expert-fmt auto` reproduces the historical layout.
   `tools/gate_g1.sh` runs three configurations × three prompts × 200 tokens at temp 0 and prints the
   pre-committed verdict (KEEP / SAFE-ONLY / NARROW, exit 0 / 2 / 3).
+- **Protocol (v2, 2026-12-20):** **teacher forcing**. The native run freely generates N tokens at
+  temp 0; that token sequence becomes a replay script (`--replay-tokens`); each cache configuration is
+  re-run on that exact sequence and dumps the logits *before* every forced token. Free-running
+  comparison was tried first and is invalid: after the first differing token the two runs are no longer
+  on the same prefix, so every later KL/top-1 compares distributions over different contexts. The first
+  N100 run produced exactly that artefact (top-1 1-26 %, KL 18-25); those numbers are **not** a quality
+  measurement and must not be quoted. The gate now runs with `--no-mtp --no-suffix --ue-inject-chunks 0
+  --no-sysprompt-cache --no-igpu` so the only variable left is the cache.
 - **Status:** TOOLING VERIFIED, QUALITY STILL **UNMEASURED** (2026-12-20). `tests/logit_dump.test.cpp`
   writes 32 records with the same writer the CLI uses, runs `quality_eval.py --compare` on them and
   checks that identical dumps pass while a jittered twin fails; `quality_eval.py --self-test` covers the

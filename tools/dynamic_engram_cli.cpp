@@ -154,6 +154,13 @@ static long g_jsonl_pos = 0;
 // True only around the sampler calls that commit a token to the output stream; MTP draft/verify
 // calls sample on speculative logits and must not appear in the dump.
 static bool g_jsonl_primary = false;
+
+// --replay-tokens (Gate G1): a fixed token sequence is consumed instead of sampling, one logit dump
+// per step *before* the forced token is appended. Two engines replayed on the same sequence are
+// compared on identical prefixes, which is the only way a per-position logit comparison means
+// anything (free-running generation diverges after the first differing token).
+static std::vector<int32_t> g_replay_toks;
+static bool g_no_sysprompt_cache = false;
 static int32_t g_im_end_id_dbg = -1;
 
 static void build_top_kp_dist(
@@ -370,6 +377,8 @@ int main(int argc, char **argv) try {
             "  --dump-logits-jsonl <path>  Write per-token top-N logits as JSONL (schema of tools/quality_eval.py)\n"
             "  --dump-logits-topn <N>      Depth of that dump (default 20)\n"
             "  --tokenizer-info      Print vocab/merge/special-tag counts and encode probes, then exit\n"
+            "  --replay-tokens <path> Teacher forcing: consume whitespace-separated token ids (Gate G1)\n"
+            "  --no-sysprompt-cache  Do not reuse the persisted system-prompt KV state (deterministic prefix)\n"
             "  --expert-fmt <mode>   Cache build only: auto (default, edges A2-8L) | a2_8l (all 40 layers) | hybrid (all HYBRID)\n"
             "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
             argv[0]);
@@ -422,6 +431,16 @@ int main(int argc, char **argv) try {
         else if (a == "--cache" && i + 1 < argc)          cache_path = argv[++i];
         else if (a == "--build-cache")                    build_cache = true;
         else if (a == "--tokenizer-info")                 tokenizer_info = true;
+        else if (a == "--no-sysprompt-cache")             g_no_sysprompt_cache = true;
+        else if (a == "--replay-tokens" && i + 1 < argc) {
+            const std::string rp = argv[++i];
+            std::ifstream rf(rp);
+            if (!rf) { std::fprintf(stderr, "[ERROR] cannot read --replay-tokens file: %s\n", rp.c_str()); return 1; }
+            g_replay_toks.clear();
+            long long v = 0;
+            while (rf >> v) g_replay_toks.push_back(static_cast<int32_t>(v));
+            if (g_replay_toks.empty()) { std::fprintf(stderr, "[ERROR] --replay-tokens file is empty: %s\n", rp.c_str()); return 1; }
+        }
         else if (a == "--native")                         native_mode = true;
         else if (a == "--chat")                           chat_mode = true;
         else if (a == "--json-chat")                      { json_chat = true; chat_mode = true; }
@@ -1097,6 +1116,32 @@ int main(int argc, char **argv) try {
         }
         const double pref_ms = prefill_already_done ? prefill_done_ms : (Qwen4MoeRuntime::now_ms() - tp0);
         if (on_after_prefill) on_after_prefill();
+
+        // Teacher-forced replay: consume a fixed token sequence, dumping the logits of every step
+        // before its forced token is appended. No sampling happens, so the trajectory is identical
+        // to the run that produced the sequence and logits line up position by position.
+        if (!g_replay_toks.empty()) {
+            const std::size_t n_rep = g_replay_toks.size();
+            std::fprintf(stderr, "[REPLAY] teacher forcing %zu tokens from position %d\n", n_rep, pos);
+            const double tr0 = Qwen4MoeRuntime::now_ms();
+            std::size_t done = 0;
+            for (std::size_t i = 0; i < n_rep && pos < max_seq - 1; ++i) {
+                const int32_t forced = g_replay_toks[i];
+                if (g_jsonl_fp) {
+                    const bool prev = g_jsonl_primary;
+                    g_jsonl_primary = true;
+                    dump_logits_jsonl(rt.logits.data(), rt.vocab_size, forced);
+                    g_jsonl_primary = prev;
+                }
+                ++done;
+                if (i + 1 < n_rep) rt.forward_token(forced, pos++, true);
+            }
+            const double el = Qwen4MoeRuntime::now_ms() - tr0;
+            std::fprintf(stderr, "[REPLAY] %zu/%zu forced steps in %.1f s (%.2f tok/s), %ld logit records\n",
+                         done, n_rep, el / 1e3, 1000.0 * static_cast<double>(done) / std::max(el, 1.0), g_jsonl_pos);
+            g_in_gen = 0;
+            return;
+        }
 
         std::vector<double> step_ms_per_tok;
         double sum_dense = 0, sum_hc = 0, sum_ple = 0, sum_moe = 0, sum_io = 0, sum_lm = 0, sum_mtp = 0;
@@ -2119,6 +2164,7 @@ int main(int argc, char **argv) try {
     // Persistent NVMe cache for system_prompt prefix (~20 ms load instead of ~7-9 s prefill on every start / /reset)
     auto load_or_build_sysprompt_cache = [&](int &pos_ref, bool &sys_primed_ref, bool quiet) -> bool {
         sys_primed_ref = false;
+        if (g_no_sysprompt_cache) return false;   // deterministic prefix for a logit comparison
         if (system_prompt.empty() || native_mode) return false;
         const std::string sys_prefix = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
         const std::vector<int32_t> sys_toks = gguf.encode(sys_prefix);
