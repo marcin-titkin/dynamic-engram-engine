@@ -27,7 +27,11 @@ Second JTBD (research): *"I want a platform for experiments with weight tiering,
 
 The entire gain **comes from bit-width, not from kernels**: trunk at 3.06 bpw, experts at 2.06/3.06 bpw, DeltaNet state in FP16, KV in INT8, `lm_head` screened by a 1-bit sketch. That is the point of the product — *compression plus tiering as a mixed-precision mechanism on single-channel DDR4 hardware*.
 
-**The price of that gain is currently unknown.** Closing that unknown (DEE-101) is a precondition for v1.0 — see §6.
+**The price of that gain is now measured, and it is too high.** Against the engine's own native path the cache
+keeps 62.50 % top-1 (KL 3.06) at the worst prompt, against a 95 % bar fixed in advance (`RESULTS.md` R-11).
+Against the `llama.cpp` anchor in the first paragraph the speed advantage is ≈1.5x, not 3x. Whether the project
+continues, parks or retires the cache is decided by `CLOSING.md` §3, whose thresholds were fixed before the
+attribution was run.
 
 ## 4. What this is NOT (deliberate non-goals)
 
@@ -35,7 +39,7 @@ The entire gain **comes from bit-width, not from kernels**: trunk at 3.06 bpw, e
 2. **Not a server.** No batching, no concurrency, no priorities, no auth. `--json-chat` is an interface for one local GUI, not an API.
 3. **Not a desktop tool to use next to a browser.** 1.7–2.7× slowdown under background load is documented; four cores have no headroom.
 4. **No tool-calling, grammars or structured output.** If you need those, use `llama.cpp`.
-5. **No Q4_K_M quality guarantee.** Until DEE-101 lands we do not know what we lose, so we promise nothing.
+5. **No Q4_K_M quality guarantee — and now a measured negative one.** The stack costs 24–38 points of top-1 (`RESULTS.md` R-11); the cache path is a speed/aperture experiment, not a fidelity-preserving mode.
 6. **Not cross-platform.** Linux x86_64, AVX-VNNI, `io_uring`. Windows/macOS are out of scope.
 
 ## 5. KPIs and thresholds
@@ -67,7 +71,7 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 - [ ] **DEE-105** — MoE: row-block flattening, K5 ≥ 15 GB/s, with an equivalence test.
 - [ ] **DEE-106** — cache integrity (`--verify-cache` plus a checksum written by `--build-cache`).
 - [ ] **DEE-107** — `mlock`, a memory budget and automatic `--hot-experts` degradation under pressure.
-- [ ] **DEE-108** — one CI workflow (`.github/workflows/ci.yml`): build + `ctest` + harness `--self-test`.
+- [x] **DEE-108** — one CI workflow (`.github/workflows/ci.yml`): build + `ctest` + harness `--self-test`.
 
 ## 7. Roadmap
 

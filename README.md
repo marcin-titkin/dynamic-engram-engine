@@ -4,6 +4,12 @@
 
 # dynamic-engram-engine
 
+> **Status 2026-12-20 — the quality gate failed and the project is being closed.** The tiered cache keeps
+> 62.5 % top-1 against the engine's own native path (KL 3.06) while being ~3× faster; the bar fixed in advance
+> was 95 %. The close-out runbook, with its thresholds written before the deciding measurements, is
+> [CLOSING.md](CLOSING.md). Everything below documents what was built; what survives the closure is the
+> tokenizer fast path, the logit-dump quality harness and the model-free test suite.
+
 **Website:** [dee.titkin.com](https://dee.titkin.com) · **Benchmarks:** [BENCHMARK.md](BENCHMARK.md) · **License:** [Apache 2.0](LICENSE)
 
 Offline, zero-dependency C++20 MoE + Engram inference engine and local knowledge base for low-TDP edge CPUs — developed and benchmarked on a **GMKtec NucBox G3** (**Intel N100**, 4 Gracemont cores, 1× DDR4-3200 16 GB RAM, Intel UHD Xe-LP iGPU, NVMe, **0 MiB process swap**).
