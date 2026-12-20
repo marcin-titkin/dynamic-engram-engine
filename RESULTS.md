@@ -171,3 +171,20 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
 - Any number without a reproduction command.
 - Any "should be faster" without an on-device measurement.
 - Any comparison against `llama.cpp` — until DEE-101b lands.
+
+### R-18 — Gate Attribution (`gate_attrib.sh`, hybrid) & OpenMP/B=4 Determinism Audit
+- **Date:** 2026-12-20
+- **Status:** Closed — **verdict `X3 · RETIRE`** (with an explicit methodological caveat regarding `B=4`/OpenMP noise).
+- **Configuration:** `cache_hybrid.n100cache`, 200-token teacher-forcing replay (`en_tech`, `pl_eng`, `code`), variants `baseline`, `--sieve-k 250000`, `--exact-q8-hc`, and both combined; plus 5-token diagnostic logit checks (`--temp 0`, `1t` vs `4t`, `B=1` vs `B=4`).
+- **Attribution findings (with noise caveat):**
+  - Disabling the `lm_head` sieve (`--sieve-k 250000`), using higher-precision HC gates (`--exact-q8-hc`), or combining both does not eliminate the primary quality loss (`ppl ratio` ~2.53–2.65; attribution top-1 up to 63.00% max).
+  - **Methodological caveat (discovered post-run):** Two runs of the same input (`cache_hybrid_en_tech.jsonl` vs `attrib_hybrid/baseline_en_tech.jsonl`, `--threads 4`, `B=4`) diverged on **17/200 tokens (8.5%)** with `|dlogit| = 1.1652` at `pos=0`. Short 5-token checks confirmed:
+    - `--no-batch-prefill` (`B=1`): `4t vs 4t` = `0.0000` (no race inside decode itself),
+    - `1t vs 1t`: `0.0000` (deterministic on a single thread),
+    - `1t vs 4t` (`B=1`): deterministic divergence (e.g., `1.3566` at `pos=0` for `base` and `nosieve`; `0.7465` at `pos=1` for `--exact-q8-hc`),
+    - Even with all 4 mitigations enabled together (`1t`, `B=1`, `--exact-q8-hc`, `--sieve-k 250000`), top-1 agreement with `native` over 5 tokens is **2/5**, and error at `pos=1` is **3.24–3.37** logits.
+- **Root-cause diagnosis (code + format math):**
+  - Seed alignment (`q4_layer_seed(l, 0..8)`) and `SmoothQuant` vectors (`inv_s_*`) between `build_cache_from_gguf` and the inference path were verified consistent.
+  - The primary loss stems from the v2 cache design: secondary quantization of dense layers (`attn_q/k/v/o`, `attn_qkv_gate`, `ssm_out`, `sh_*`) into `A2-8L` and `SmoothQuant` (`a=0.80`, `clamp(0.05, 20.0)`) prior to block-256 `FWHT`, paired with systematic downward shifts in winner logits (negative `d_top1_signed` across all 24 buckets).
+  - Deltas on the order of `+1.0` to `+2.5` pts in `gate_attrib.sh` sit at the run-to-run noise floor and **do not** establish meaningful quality recovery.
+- **Final verdict:** `X3 · RETIRE` for the v2 cache format on Intel N100.
