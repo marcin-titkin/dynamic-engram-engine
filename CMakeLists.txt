@@ -31,6 +31,14 @@ target_include_directories(dynamic_engram_kernel_numeric PRIVATE src)
 target_compile_options(dynamic_engram_kernel_numeric PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(dynamic_engram_kernel_numeric PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
 
+# PM ticket DEE-113: differential ID test and throughput benchmark for the tokenizer fast path.
+add_executable(dynamic_engram_tokenizer_ids
+    tests/tokenizer_ids.test.cpp
+)
+target_include_directories(dynamic_engram_tokenizer_ids PRIVATE src tests)
+target_compile_options(dynamic_engram_tokenizer_ids PRIVATE ${GRACEMONT_FLAGS})
+target_link_libraries(dynamic_engram_tokenizer_ids PRIVATE pthread)
+
 add_executable(io_engine_stress_test
     tests/io_engine_stress.cpp
 )
@@ -61,3 +69,4 @@ add_test(NAME dynamic_engram_io_status COMMAND dynamic_engram_smoke_test --io-st
 add_test(NAME dynamic_engram_snapshot_validation COMMAND dynamic_engram_smoke_test --snapshot-validation)
 add_test(NAME io_engine_stress COMMAND io_engine_stress_test)
 add_test(NAME dynamic_engram_kernel_numeric COMMAND dynamic_engram_kernel_numeric)
+add_test(NAME dynamic_engram_tokenizer_ids COMMAND dynamic_engram_tokenizer_ids)

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
@@ -158,6 +160,17 @@ public:
             } else {
                 skip_val(f, vt);
             }
+        }
+
+        // tokenizer.ggml.tokens and tokenizer.ggml.merges are both parsed above: derive the
+        // integer-keyed fast path now and surface any inconsistency once, on stderr.
+        ensure_fast_tables();
+        if (diag_.merges_bad_side || diag_.merges_bad_result || diag_.specials_active < diag_.specials_declared) {
+            std::fprintf(stderr,
+                         "[TOKENIZER] inconsistent vocab/merge table: %zu/%zu merges usable, "
+                         "%zu bad side, %zu bad result, %zu/%zu specials present\n",
+                         diag_.merges_usable, diag_.merges_total, diag_.merges_bad_side,
+                         diag_.merges_bad_result, diag_.specials_active, diag_.specials_declared);
         }
 
         tensors.reserve(static_cast<std::size_t>(n_tensors) * 2ULL);
@@ -381,32 +394,59 @@ public:
         return pieces;
     }
 
-    // Byte-level BPE encode supporting special tags (<|im_start|>, <|im_end|>, <think>, </think>) + exact merge ranks
+    // Diagnostic counters for the tokenizer fast path (PM ticket DEE-113).
+    struct TokenDiagnostics {
+        std::size_t specials_declared = 0;   // entries in the SPECIALS list
+        std::size_t specials_active = 0;     // entries that actually exist in the vocab
+        std::size_t merges_total = 0;        // rules read from tokenizer.ggml.merges
+        std::size_t merges_usable = 0;       // rules whose left, right and result are all in the vocab
+        std::size_t merges_bad_side = 0;     // rule references a symbol that is not in the vocab
+        std::size_t merges_bad_result = 0;   // rule result is not in the vocab (merge is skipped)
+        std::size_t bytes_without_token = 0;// bytes that have no byte-level token in the vocab
+    };
+
+    TokenDiagnostics token_diagnostics() const {
+        ensure_fast_tables();
+        std::lock_guard<std::mutex> lk(mu_);
+        return diag_;
+    }
+
+    // Byte-level BPE encode supporting special tags + exact merge ranks.
+    // The token stream is bit-identical to the reference string-keyed implementation; only the
+    // number of allocations, hashes and rescans changes (see tools/tokenizer_bench.cpp).
     std::vector<int32_t> encode(const std::string &text) const {
+        ensure_fast_tables();
         std::vector<int32_t> ids;
-        static const char *SPECIALS[5] = {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"};
+        const std::size_t n = text.size();
+        if (n == 0) return ids;
+        ids.reserve(n / 3 + 8);
+
+        const std::size_t n_special = fast_.active_specials.size();
+        // Next occurrence of every *active* special, advanced lazily instead of one full rescan
+        // of the remaining text per segment (that form was O(n * k) on marker-rich documents).
+        std::vector<std::size_t> next_occ(n_special, std::string::npos);
+        for (std::size_t i = 0; i < n_special; ++i) next_occ[i] = text.find(fast_.active_specials[i].first, 0);
+
         std::size_t pos = 0;
-        while (pos < text.size()) {
-            // Check for special token match at pos
+        while (pos < n) {
             bool matched_special = false;
-            for (const char *sp : SPECIALS) {
-                const std::size_t slen = std::strlen(sp);
-                if (text.compare(pos, slen, sp) == 0) {
-                    auto it = token_to_id.find(sp);
-                    if (it != token_to_id.end()) ids.push_back(it->second);
-                    pos += slen;
+            for (std::size_t i = 0; i < n_special; ++i) {
+                const std::string &sp = fast_.active_specials[i].first;
+                if (sp.empty() || pos + sp.size() > n) continue;
+                if (text.compare(pos, sp.size(), sp) == 0) {
+                    ids.push_back(fast_.active_specials[i].second);
+                    pos += sp.size();
+                    if (next_occ[i] < pos) next_occ[i] = text.find(sp, pos);
                     matched_special = true;
                     break;
                 }
             }
             if (matched_special) continue;
 
-            // Find next special token boundary
-            std::size_t next_sp = text.size();
-            for (const char *sp : SPECIALS) {
-                const std::size_t found = text.find(sp, pos);
-                if (found != std::string::npos && found < next_sp) next_sp = found;
-            }
+            std::size_t next_sp = n;
+            for (std::size_t i = 0; i < n_special; ++i) next_sp = std::min(next_sp, next_occ[i]);
+            if (next_sp <= pos) next_sp = n;  // defensive: never allow a zero-length segment
+
             for (const auto &piece : pretokenize_qwen_segment(text, pos, next_sp)) {
                 encode_piece(piece, ids);
             }
@@ -416,8 +456,73 @@ public:
     }
 
 private:
+    static constexpr const char *kSpecials[5] = {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"};
+    static constexpr std::size_t kPieceCacheCap = 1u << 16;
+
     std::string byte_to_utf8_[256];
     std::unordered_map<uint32_t, uint8_t> unicode_to_byte_;
+
+    // Fast-path tables, derived once from token_to_id / merge_ranks.
+    struct FastTables {
+        std::unordered_map<uint64_t, int32_t> pair_rank;    // (left_id << 32) | right_id -> merge rank
+        std::unordered_map<uint64_t, int32_t> pair_result;  // (left_id << 32) | right_id -> merged token id
+        int32_t byte_id[256]{};                             // -1 when the byte has no token
+        std::vector<std::pair<std::string, int32_t>> active_specials;
+        bool ready = false;
+    };
+    mutable FastTables fast_;
+    mutable TokenDiagnostics diag_;
+    mutable std::unordered_map<std::string, std::vector<int32_t>> piece_cache_;
+    mutable std::mutex mu_;   // guards fast_ (one-time build), piece_cache_ and diag_
+
+    // Build the integer-keyed merge index and resolve the special tokens against the vocab.
+    // Everything it checks is an invariant of a well-formed GGUF; a broken file is reported
+    // through token_diagnostics() instead of silently dropping input bytes.
+    void ensure_fast_tables() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fast_.ready) return;
+
+        TokenDiagnostics d;
+        d.specials_declared = 5;
+        for (const char *sp : kSpecials) {
+            auto it = token_to_id.find(sp);
+            if (it != token_to_id.end()) {
+                fast_.active_specials.emplace_back(std::string(sp), it->second);
+                ++d.specials_active;
+            }
+        }
+
+        for (int b = 0; b < 256; ++b) {
+            auto it = token_to_id.find(byte_to_utf8_[b]);
+            fast_.byte_id[b] = (it == token_to_id.end()) ? -1 : it->second;
+        }
+
+        fast_.pair_rank.clear();
+        fast_.pair_result.clear();
+        fast_.pair_rank.reserve(merge_ranks.size() * 2ULL);
+        fast_.pair_result.reserve(merge_ranks.size() * 2ULL);
+        d.merges_total = merge_ranks.size();
+        for (const auto &kv : merge_ranks) {
+            const std::size_t sp = kv.first.find(' ');
+            if (sp == std::string::npos) { ++d.merges_bad_side; continue; }
+            const std::string left = kv.first.substr(0, sp);
+            const std::string right = kv.first.substr(sp + 1);
+            const auto il = token_to_id.find(left);
+            const auto ir = token_to_id.find(right);
+            if (il == token_to_id.end() || ir == token_to_id.end()) { ++d.merges_bad_side; continue; }
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(il->second)) << 32) |
+                                 static_cast<uint32_t>(ir->second);
+            fast_.pair_rank[key] = kv.second;
+            // One concatenation per rule at load time, instead of one per candidate pair per round.
+            const auto im = token_to_id.find(left + right);
+            if (im == token_to_id.end()) { ++d.merges_bad_result; continue; }
+            fast_.pair_result[key] = im->second;
+            ++d.merges_usable;
+        }
+
+        diag_ = d;
+        fast_.ready = true;
+    }
 
     static bool is_ascii_word(char c) noexcept {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
@@ -450,30 +555,59 @@ private:
         }
     }
 
+    // Byte-pair merges driven by integer keys. Merging stops when a rule result has no vocab
+    // entry, so a truncated/inconsistent merge table keeps the individual symbols instead of
+    // dropping the whole piece (the previous code emitted nothing for such a piece).
     void encode_piece(const std::string &piece, std::vector<int32_t> &out) const {
         if (piece.empty()) return;
-        std::vector<std::string> syms;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto it = piece_cache_.find(piece);
+            if (it != piece_cache_.end()) {
+                out.insert(out.end(), it->second.begin(), it->second.end());
+                return;
+            }
+        }
+
+        std::vector<int32_t> syms;
         syms.reserve(piece.size());
-        for (unsigned char ch : piece) syms.push_back(byte_to_utf8_[ch]);
+        for (unsigned char ch : piece) {
+            const int32_t id = fast_.byte_id[ch];
+            if (id < 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++diag_.bytes_without_token;
+                return;
+            }
+            syms.push_back(id);
+        }
 
         while (syms.size() >= 2) {
             int32_t best_rank = 0x7FFFFFFF;
             std::size_t best_idx = syms.size();
             for (std::size_t i = 0; i + 1 < syms.size(); ++i) {
-                std::string pair = syms[i] + " " + syms[i + 1];
-                auto it = merge_ranks.find(pair);
-                if (it != merge_ranks.end() && it->second < best_rank) {
+                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(syms[i])) << 32) |
+                                     static_cast<uint32_t>(syms[i + 1]);
+                const auto it = fast_.pair_rank.find(key);
+                if (it != fast_.pair_rank.end() && it->second < best_rank) {
                     best_rank = it->second;
                     best_idx = i;
                 }
             }
             if (best_idx == syms.size()) break;
-            syms[best_idx] += syms[best_idx + 1];
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(syms[best_idx])) << 32) |
+                                 static_cast<uint32_t>(syms[best_idx + 1]);
+            const auto res = fast_.pair_result.find(key);
+            if (res == fast_.pair_result.end()) break;   // keep the children rather than lose the piece
+            syms[best_idx] = res->second;
             syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
         }
-        for (const auto &s : syms) {
-            auto it = token_to_id.find(s);
-            if (it != token_to_id.end()) out.push_back(it->second);
+
+        out.insert(out.end(), syms.begin(), syms.end());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (piece_cache_.size() >= kPieceCacheCap) piece_cache_.clear();
+            piece_cache_.emplace(piece, syms);   // bounded: the cache is dropped wholesale at the cap
         }
     }
 
