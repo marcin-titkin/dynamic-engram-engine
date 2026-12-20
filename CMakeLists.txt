@@ -39,6 +39,14 @@ target_include_directories(dynamic_engram_tokenizer_ids PRIVATE src tests)
 target_compile_options(dynamic_engram_tokenizer_ids PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(dynamic_engram_tokenizer_ids PRIVATE pthread)
 
+# PM ticket DEE-101b: the CLI's logit dump must feed tools/quality_eval.py unchanged.
+add_executable(dynamic_engram_logit_dump
+    tests/logit_dump.test.cpp
+)
+target_include_directories(dynamic_engram_logit_dump PRIVATE src tools)
+target_compile_options(dynamic_engram_logit_dump PRIVATE ${GRACEMONT_FLAGS})
+target_link_libraries(dynamic_engram_logit_dump PRIVATE pthread)
+
 add_executable(dynamic_engram_tokenizer_bench
     tools/tokenizer_bench.cpp
 )
@@ -77,3 +85,4 @@ add_test(NAME dynamic_engram_snapshot_validation COMMAND dynamic_engram_smoke_te
 add_test(NAME io_engine_stress COMMAND io_engine_stress_test)
 add_test(NAME dynamic_engram_kernel_numeric COMMAND dynamic_engram_kernel_numeric)
 add_test(NAME dynamic_engram_tokenizer_ids COMMAND dynamic_engram_tokenizer_ids)
+add_test(NAME dynamic_engram_logit_dump COMMAND dynamic_engram_logit_dump)

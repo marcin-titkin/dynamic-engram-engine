@@ -3476,11 +3476,35 @@ struct Qwen4MoeRuntime {
         return mtp_catchup_and_draft_n(hs, ts, 2, pos_prev, batch_logits[MAX_VB].data(), mtp_ms_out);
     }
 
+    // Expert-format policy for a cache build (PM ticket DEE-114).
+    //   AUTO  - the historical layout: blk.0..3 and blk.38..39 in A2-8L (3.06 bpw), core in HYBRID_25B (2.40 bpw)
+    //   A2_8L - all 40 layers in A2-8L: the reference-safe cache for the quality gate (+~2.3 GB on 256 experts)
+    //   HYBRID- all 40 layers in HYBRID_25B: smallest and fastest, lowest fidelity
+    enum class ExpertFmtPolicy : int { AUTO = 0, A2_8L = 1, HYBRID = 2 };
+
+    static const char *expert_fmt_name(ExpertFmtPolicy p) {
+        switch (p) {
+            case ExpertFmtPolicy::A2_8L: return "a2_8l";
+            case ExpertFmtPolicy::HYBRID: return "hybrid";
+            default: return "auto";
+        }
+    }
+
+    static bool layer_is_edge_a28(int l, int n_layers, ExpertFmtPolicy p) {
+        if (p == ExpertFmtPolicy::A2_8L) return true;
+        if (p == ExpertFmtPolicy::HYBRID) return false;
+        return (l < 4 || l >= n_layers - 2);
+    }
+
     // Build Precision-Tiered v2 Qwen4 SSD Cache (A2-8L edges blk.0..3,38..39 + HYBRID_25B core + 64-tok bilingual SmoothQuant!)
     static void build_cache_from_gguf(
         const GgufModelFile &gguf, const std::string &engram_path, const std::string &out_cache_path,
-        float smooth_alpha = 0.80f, int build_threads = 4) {
-        std::fprintf(stderr, "=== BUILDING QWEN4-35B-A3B TIERED v2 CACHE (A2-8L edges + HYBRID_25B core, SmoothQuant a=%.2f) ===\n", smooth_alpha);
+        float smooth_alpha = 0.80f, int build_threads = 4, int expert_fmt = 0) {
+        const ExpertFmtPolicy policy = (expert_fmt == 1) ? ExpertFmtPolicy::A2_8L
+                                      : (expert_fmt == 2) ? ExpertFmtPolicy::HYBRID
+                                                          : ExpertFmtPolicy::AUTO;
+        std::fprintf(stderr, "=== BUILDING QWEN4-35B-A3B TIERED v2 CACHE (expert-fmt=%s, SmoothQuant a=%.2f) ===\n",
+                     expert_fmt_name(policy), smooth_alpha);
         const double t_start = now_ms();
 
         // Step 1: 64-token diverse bilingual (PL diacritics + Math + Code + Assistant turn) SmoothQuant + Router calibration
@@ -3576,13 +3600,26 @@ struct Qwen4MoeRuntime {
         hdr.experts_off = off;
         hdr.layer_expert_stride = 0;
         for (int l = 0; l < N_LAYERS; ++l) {
-            const bool is_edge_a28 = (l < 4 || l >= N_LAYERS - 2);
+            const bool is_edge_a28 = layer_is_edge_a28(l, N_LAYERS, policy);
             hdr.layer_exp_fmt[l]   = is_edge_a28 ? 1U : 0U;
             hdr.layer_exp_bytes[l] = is_edge_a28 ? Q35_EXPERT_A2_8L_TOTAL : Q35_EXPERT_H25_TOTAL;
             hdr.layer_exp_off[l]   = off;
             off += q35_align_4k(static_cast<std::size_t>(N_EXPERTS) * hdr.layer_exp_bytes[l]);
         }
         hdr.total_file_bytes = off;
+
+        // Layout summary: the gate protocol (PRODUCT.md §7, DEE-114) needs to know which cache it measured.
+        {
+            int n_a28 = 0, n_h25 = 0;
+            for (int l = 0; l < N_LAYERS; ++l) { if (hdr.layer_exp_fmt[l] == 1U) ++n_a28; else ++n_h25; }
+            std::fprintf(stderr,
+                         "[CACHE-LAYOUT] expert-fmt=%s: %d layer(s) A2-8L (%.2f MiB expert), %d layer(s) HYBRID_25B "
+                         "(%.2f MiB expert), total %.2f GiB\n",
+                         expert_fmt_name(policy), n_a28,
+                         static_cast<double>(Q35_EXPERT_A2_8L_TOTAL) / 1048576.0, n_h25,
+                         static_cast<double>(Q35_EXPERT_H25_TOTAL) / 1048576.0,
+                         static_cast<double>(hdr.total_file_bytes) / (1024.0 * 1024.0 * 1024.0));
+        }
 
         int fd = ::open(out_cache_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) throw std::runtime_error("Cannot create Qwen4 cache file: " + out_cache_path);

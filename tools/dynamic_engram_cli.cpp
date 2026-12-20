@@ -6,6 +6,7 @@
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
+#include "logit_dump_jsonl.hpp"
 #include "user_engram_doc_extract.hpp"
 #include "user_engram_ingest_v2.hpp"
 #include "user_engram_kb_ops.hpp"
@@ -143,6 +144,16 @@ static float g_freq_penalty = 0.0f;
 static std::vector<std::string> g_dbg_vocab;   // filled once from the GGUF tokenizer
 // g_dump_top_k: print the N best candidates (+ EOS rank) for every sampler call.
 static int g_dump_top_k = 0;
+
+// --dump-logits-jsonl (DEE-101b): machine-readable top-N logits per committed token, in the schema
+// tools/quality_eval.py reads: {"pos":int,"next_id":int,"topk":[[id,logit],...]}.
+static std::string g_jsonl_path;
+static std::FILE *g_jsonl_fp = nullptr;
+static int g_jsonl_topn = 20;
+static long g_jsonl_pos = 0;
+// True only around the sampler calls that commit a token to the output stream; MTP draft/verify
+// calls sample on speculative logits and must not appear in the dump.
+static bool g_jsonl_primary = false;
 static int32_t g_im_end_id_dbg = -1;
 
 static void build_top_kp_dist(
@@ -201,6 +212,17 @@ static float lookup_prob(const std::vector<std::pair<int32_t, float>> &dist, int
 // logit of EOS. This is the only way to tell a *sampling* loop from a *model-state* loop
 // (and to see whether the 1-bit lm_head sieve dropped EOS/`<|im_end|>` out of the
 // candidate set, which makes EOS literally unreachable at that step).
+// One JSONL record per committed token. Raw model logits (no temperature, no penalties) so the
+// numbers are comparable with a reference engine's logits at the same position.
+static void dump_logits_jsonl(const float *logits, int V, int32_t chosen) {
+    if (!g_jsonl_fp) return;
+    if (!write_logit_record(g_jsonl_fp, g_jsonl_pos++, chosen, logits, V, g_jsonl_topn)) {
+        std::fprintf(stderr, "[LOGIT-DUMP] write failed, closing the dump\n");
+        std::fclose(g_jsonl_fp);
+        g_jsonl_fp = nullptr;
+    }
+}
+
 static void dump_top_k_dbg(const float *logits, int V, const std::vector<int32_t> &recent_toks) {
     const auto &vocab = g_dbg_vocab;
     std::vector<std::pair<float, int32_t>> cand;
@@ -234,12 +256,12 @@ static int32_t sample_token(
     float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks, std::mt19937 &rng) {
     if (g_dump_top_k > 0) dump_top_k_dbg(logits, V, recent_toks);
     const bool use_pen = !recent_toks.empty() && (repeat_penalty > 1.0001f || presence_penalty > 1e-4f);
+    int32_t chosen = 0;
     if (temp <= 1e-4f && !use_pen) {
         int32_t best = 0; float bv = logits[0];
         for (int i = 1; i < V; ++i) { if (logits[i] > bv) { bv = logits[i]; best = i; } }
-        return best;
-    }
-    if (temp <= 1e-4f) {
+        chosen = best;
+    } else if (temp <= 1e-4f) {
         std::unordered_map<int32_t, int> seen;
         seen.reserve(recent_toks.size() * 2);
         for (int32_t rt : recent_toks) seen[rt]++;
@@ -254,11 +276,26 @@ static int32_t sample_token(
             }
             if (v > bv) { bv = v; best = i; }
         }
-        return best;
+        chosen = best;
+    } else {
+        std::vector<std::pair<int32_t, float>> dist;
+        build_top_kp_dist(logits, V, temp, top_k, top_p, repeat_penalty, presence_penalty, recent_toks, dist);
+        chosen = sample_from_dist(dist, rng);
     }
-    std::vector<std::pair<int32_t, float>> dist;
-    build_top_kp_dist(logits, V, temp, top_k, top_p, repeat_penalty, presence_penalty, recent_toks, dist);
-    return sample_from_dist(dist, rng);
+    if (g_jsonl_fp && g_jsonl_primary) dump_logits_jsonl(logits, V, chosen);
+    return chosen;
+}
+
+// Wrapper for the sampler calls that actually commit an output token (the MTP draft/verify calls
+// keep using sample_token directly, so speculative logits never reach the dump).
+static int32_t sample_primary(
+    const float *logits, int V, float temp, int top_k, float top_p,
+    float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks, std::mt19937 &rng) {
+    const bool prev = g_jsonl_primary;
+    g_jsonl_primary = true;
+    const int32_t t = sample_token(logits, V, temp, top_k, top_p, repeat_penalty, presence_penalty, recent_toks, rng);
+    g_jsonl_primary = prev;
+    return t;
 }
 
 static bool load_document_text_file(const std::string &path, std::string &out,
@@ -330,6 +367,9 @@ int main(int argc, char **argv) try {
             "  --frequency-penalty <F>  Count-based penalty, llama.cpp style (default 0.0; 0.3-0.6 tames repetition loops)\n"
             "  --sieve-k <N>         Exact lm_head candidates after the 1-bit sieve (default 1024; use 250000 to disable truncation)\n"
             "  --dump-top-k <N>      Print the sampler's top-N candidates + EOS rank every step (debug)\n"
+            "  --dump-logits-jsonl <path>  Write per-token top-N logits as JSONL (schema of tools/quality_eval.py)\n"
+            "  --dump-logits-topn <N>      Depth of that dump (default 20)\n"
+            "  --expert-fmt <mode>   Cache build only: auto (default, edges A2-8L) | a2_8l (all 40 layers) | hybrid (all HYBRID)\n"
             "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
             argv[0]);
         return help ? 0 : 1;
@@ -370,6 +410,7 @@ int main(int argc, char **argv) try {
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
     int sieve_k_arg = 0;
+    int expert_fmt_mode = 0;   // 0 = auto (current policy), 1 = a2_8l (all layers), 2 = hybrid (all layers)
     int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
 
@@ -443,6 +484,15 @@ int main(int argc, char **argv) try {
         else if (a == "--sieve-k" && i + 1 < argc)        sieve_k_arg = std::max(64, std::atoi(argv[++i]));
         else if (a == "--frequency-penalty" && i + 1 < argc) g_freq_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 3.0f);
         else if (a == "--dump-top-k" && i + 1 < argc)     g_dump_top_k = std::clamp(std::atoi(argv[++i]), 0, 50);
+        else if (a == "--dump-logits-jsonl" && i + 1 < argc) g_jsonl_path = argv[++i];
+        else if (a == "--dump-logits-topn" && i + 1 < argc)  g_jsonl_topn = std::clamp(std::atoi(argv[++i]), 1, 64);
+        else if (a == "--expert-fmt" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (v == "auto") expert_fmt_mode = 0;
+            else if (v == "a2_8l") expert_fmt_mode = 1;
+            else if (v == "hybrid") expert_fmt_mode = 2;
+            else { std::fprintf(stderr, "[ERROR] --expert-fmt must be auto|a2_8l|hybrid\n"); return 1; }
+        }
         else if (a == "--repeat-penalty" && i + 1 < argc) { repeat_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.5f, 4.0f); rp_set = true; }
         else if (a == "--presence-penalty" && i + 1 < argc) { presence_penalty = static_cast<float>(std::atof(argv[++i])); pres_set = true; }
     }
@@ -466,7 +516,8 @@ int main(int argc, char **argv) try {
     const double t_parse = Qwen4MoeRuntime::now_ms() - t0;
 
     if (build_cache) {
-        Qwen4MoeRuntime::build_cache_from_gguf(gguf, engram_path, cache_path, 0.80f, std::max(threads, 4));
+        Qwen4MoeRuntime::build_cache_from_gguf(gguf, engram_path, cache_path, 0.80f, std::max(threads, 4),
+                                               expert_fmt_mode);
         return 0;
     }
 
@@ -885,6 +936,19 @@ int main(int argc, char **argv) try {
     const int32_t im_end_id = gguf.token_to_id.count("<|im_end|>") ? gguf.token_to_id.at("<|im_end|>") : gguf.eos_id;
     g_im_end_id_dbg = im_end_id;
     if (g_dump_top_k > 0) g_dbg_vocab = gguf.vocab;
+    if (!g_jsonl_path.empty()) {
+        g_jsonl_fp = std::fopen(g_jsonl_path.c_str(), "w");
+        if (!g_jsonl_fp) {
+            std::fprintf(stderr, "[LOGIT-DUMP] cannot open '%s' for writing\n", g_jsonl_path.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[LOGIT-DUMP] top-%d logits per committed token -> %s\n", g_jsonl_topn,
+                     g_jsonl_path.c_str());
+        if (use_mtp || use_batch_prefill) {
+            std::fprintf(stderr, "[LOGIT-DUMP] note: MTP/speculative sampling is on; only committed tokens are "
+                                 "dumped. Use --no-mtp --temp 0 for a gate run that matches a reference dump.\n");
+        }
+    }
     const int32_t think_end_id = gguf.token_to_id.count("</think>") ? gguf.token_to_id.at("</think>") : -1;
     std::mt19937 rng(42);
 
@@ -1049,7 +1113,7 @@ int main(int argc, char **argv) try {
             last_answer_text += piece;
         };
 
-        int32_t next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+        int32_t next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
         int gen = 0;
         const int eff_think_budget = (last_ue_inj.num_chunks > 0 && ue_think_budget > 0)
                                          ? (think_budget > 0 ? std::min(think_budget, ue_think_budget) : ue_think_budget)
@@ -1096,10 +1160,10 @@ int main(int argc, char **argv) try {
                         next_tok = forced_think_close_seq[forced_close_idx++];
                     } else {
                         forced_close_active = false;
-                        next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                        next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     }
                 } else {
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                 }
             }
         } else {
@@ -1198,10 +1262,10 @@ int main(int argc, char **argv) try {
                             next_tok = forced_think_close_seq[forced_close_idx++];
                         } else {
                             forced_close_active = false;
-                            next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                            next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                         }
                     } else {
-                        next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                        next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     }
                     continue;
                 }
@@ -1356,7 +1420,7 @@ int main(int argc, char **argv) try {
                     sum_moe += st.moe_cpu_ms; sum_io += st.io_wait_ms; sum_lm += st.lm_head_ms;
                     tot_hits += st.hot_expert_hits; tot_cold += st.cold_expert_reads;
                     tot_active_exp += st.active_experts; tot_trunk_toks += 1;
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_tok = sample_primary(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                     continue;
                 }
 
@@ -1443,7 +1507,7 @@ int main(int argc, char **argv) try {
 
                 if (n_acc == B_verify - 1 && !hit_budget) {
                     // JACKPOT: ALL B_verify-1 candidates accepted -> sample bonus token from last trunk logits!
-                    next_after = sample_token(rt.batch_logits[B_verify - 1].data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    next_after = sample_primary(rt.batch_logits[B_verify - 1].data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
                 }
 
                 pos += (n_acc + 1);
