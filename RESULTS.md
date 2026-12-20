@@ -67,12 +67,38 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
 - **Value:** `VmSwap` 0 MiB, `VmRSS` 6.96–6.98 GiB (`152/256` hot experts, `PURE_AR`)
 - **Status:** MEASURED
 
-## R-11 · **Output quality (K1–K3 from PRODUCT.md)**
-- **Value:** —
-- **Status:** **UNMEASURED — blocking for v1.0**
-- **What we measure:** top-1 agreement, KL(ref‖test) on top-k, PPL ratio vs `llama.cpp` with the same GGUF, `temp=0`, 200 tokens, 3 prompts (technical EN, PL, code); separately for `--native` and for the A2 cache.
-- **Tool:** `./tools/gate_g1.sh <core.gguf> <engram.gguf>` runs the whole matrix (native / hybrid cache / A2-8L cache × 3 prompts × 200 tokens, temp 0) and prints the verdict; single comparison: `python3 tools/quality_eval.py --compare ref.jsonl test.jsonl --skip-ref N --max-pos 200 --json-out m.json`
-- **Owner:** DEE-101 / DEE-101b
+## R-11 · **Output quality (K1–K3 from PRODUCT.md) — MEASURED, GATE FAILED**
+- **Value (Gate G1, 2026-12-20, N100, 4 threads, teacher-forced, 200 positions per prompt):**
+
+  | cache | prompt | top-1 | KL(ref‖test) |
+  |---|---:|---:|---:|
+  | hybrid (auto) | en_tech | 62.50 % | 2.486 |
+  | hybrid (auto) | pl_eng | 66.00 % | 3.063 |
+  | hybrid (auto) | code | 76.00 % | 0.667 |
+  | A2-8L (safe) | en_tech | 65.50 % | 1.593 |
+  | A2-8L (safe) | pl_eng | 69.50 % | 2.959 |
+  | A2-8L (safe) | code | 76.50 % | 0.540 |
+
+  Worst case: **62.5 % top-1 / 3.06 KL** (hybrid), **65.5 % / 2.96 KL** (A2-8L).
+- **Status:** MEASURED (2026-12-20, `feat/tokenizer-fast-path` + `tools/gate_g1.sh` v3).
+- **Verdict: NARROW.** The criterion was fixed before measuring (`PRODUCT.md` §7): top-1 ≥ 95 % → keep the
+  cache, 85–95 % → ship only A2-8L, **< 85 % → the cache is a research artefact, not a product path.** Both
+  layouts land far below 85 %, so the tiered A2 cache cannot be described as quality-preserving.
+- **Command:** `./tools/gate_g1.sh <core.gguf> <engram.gguf> --work ./g1_work --threads 4`
+  (log `g1_run3.log`; metrics JSONs in `g1_work/metrics/`).
+- **Method:** reference is the engine's own `--native` GGUF path. The native run generates 200 tokens at
+  temp 0; that sequence is replayed by each cache configuration (`--replay-tokens`), logits are dumped
+  before every forced token, and everything runs with `--no-mtp --no-suffix --ue-inject-chunks 0
+  --no-sysprompt-cache --no-igpu`. Free-running comparison was tried first and is invalid: after the first
+  differing token the engines are no longer on the same prefix (artefact: top-1 1–26 %, KL 18–25; see R-14).
+- **Attribution is open and it is the interesting part:** going from 2.40 bpw experts in 34 of 40 layers
+  to 3.06 bpw in all 40 buys only **+3 points** of top-1 and −0.1 KL. Expert quantisation is therefore
+  *not* the dominant term — the damage is dominated by a component shared by both layouts: the 1-bit
+  `lm_head` candidate sieve, the Q4_0 Hyper-Connection path, the dense A2-8L packing, SmoothQuant scales or
+  the INT8 KV path. `tools/gate_attrib.sh` (DEE-115) re-runs the same replay with one of those pushed back
+  to exact arithmetic at a time; until it runs, no claim about *which* approximation costs the quality.
+- **What this does not say:** it is not a comparison against `llama.cpp` (that is DEE-101c), and it does not
+  say the engine is unusable for chat — it says the numbers that justify the cache do not exist.
 
 ## R-12 · Kernel numeric tests
 - **Value:** `ctest -R kernel_numeric` → 8/8 PASS; A2-4L/A2-8L GEMV agrees with an independently decoded reference to **5–9 × 10⁻⁹** (relative error, with and without FWHT); packer SNR: **9.28 dB** (A2-4L) / **14.30 dB** (A2-8L)
@@ -128,6 +154,15 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
   sandbox cannot hold it, so R-11 stays UNMEASURED and blocks v1.0.
 - **Commands:** `./build/dynamic_engram_logit_dump`, `python3 tools/quality_eval.py --self-test`,
   `./tools/gate_g1.sh <core.gguf> <engram.gguf>`
+
+## R-15 · Native vs tiered cache throughput (same runs as R-11)
+- **Value (N100, 4 threads, 144/256 hot experts, three prompts, measured twice on 2026-12-20):**
+  - native GGUF (`--native`, B=1): **3.31–3.56 tok/s**, prefill 33.9–41.1 s for a 271–285-token prompt
+  - tiered cache: **10.07–10.78 tok/s**, prefill 3.38–5.04 s for the same prompts
+  - per-stage (cache): dense 38–40 + hc 13–14 + ple 1 + moe 29–36 + io 2–5 + lm 3.3 ms/token
+- **Status:** MEASURED (2026-12-20). This is the honest upside of the cache: **≈3× decode, ≈8× prefill**.
+- **Meaning:** the cache buys real speed and costs real fidelity (R-11). Both numbers now exist, which is the
+  point of the exercise: the product decision is a trade-off with data on both sides, not a claim.
 
 ---
 

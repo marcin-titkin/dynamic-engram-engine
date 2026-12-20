@@ -213,20 +213,21 @@ for cfg in cfgs:
     for p in prompts:
         path = os.path.join(mdir, f"{cfg}_{p}.json")
         if not os.path.exists(path):
-            rows.append((cfg, p, None, None, None))
+            rows.append((cfg, p, None, None, None, None))
             continue
         m = json.load(open(path))
         top1, kl = 100.0 * m["top1_agree"], m["kl_topk"]
-        rows.append((cfg, p, top1, kl, m.get("pass", False)))
+        rows.append((cfg, p, top1, kl, m.get("pass", False), m.get("ppl_ratio")))
         wt1, wkl, n = worst[cfg]
         worst[cfg] = (min(wt1, top1), max(wkl, kl), n + 1)
 
-print(f"{'config':<14} {'prompt':<9} {'top1%':>8} {'KL':>8} {'gate':>6}")
-for cfg, p, top1, kl, ok in rows:
+print(f"{'config':<14} {'prompt':<9} {'top1%':>8} {'KL':>8} {'ppl':>7} {'gate':>6}")
+for cfg, p, top1, kl, ok, ppl in rows:
     if top1 is None:
-        print(f"{cfg:<14} {p:<9} {'-':>8} {'-':>8} {'n/a':>6}")
+        print(f"{cfg:<14} {p:<9} {'-':>8} {'-':>8} {'-':>7} {'n/a':>6}")
     else:
-        print(f"{cfg:<14} {p:<9} {top1:8.2f} {kl:8.5f} {'pass' if ok else 'FAIL':>6}")
+        ppl_s = f"{ppl:7.3f}" if ppl is not None else f"{'-':>7}"
+        print(f"{cfg:<14} {p:<9} {top1:8.2f} {kl:8.5f} {ppl_s} {'pass' if ok else 'FAIL':>6}")
 
 if missing:
     print("\nsome comparisons did not produce metrics - fix the runs above before trusting a verdict", file=sys.stderr)
