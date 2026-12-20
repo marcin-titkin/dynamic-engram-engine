@@ -59,6 +59,8 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 
 - [ ] **DEE-101** — quality harness; K1–K3 measured and written into `RESULTS.md` with the command and the commit hash.
 - [x] **DEE-102** — kernel numeric tests for A2-4L/A2-8L in `ctest` (8 assertions, no model file needed).
+- [x] **DEE-101b** — the logit dump exists on both ends of the harness: engine JSONL out, gate JSONL in, integration test in `ctest`. K1–K3 stay unmeasured until the gate is run on hardware.
+- [x] **DEE-114** — the cache build can be forced to the reference-safe A2-8L layout, and `tools/gate_g1.sh` performs the whole matrix + verdict in one command.
 - [x] **DEE-113** — tokenizer fast path (integer merge keys, bounded pretoken cache, single-pass special scan); differential ID test in `ctest`; two silent-data-loss defects fixed.
 - [x] **DEE-103** — `--profile-dense` no longer reports zeros in `PURE_AR`; no measurement means an explicit message.
 - [x] **DEE-104** — a single source of truth for numbers (`RESULTS.md`); the README↔BENCHMARK contradiction is removed.
@@ -76,14 +78,16 @@ Rule: **K1–K3 matter more than K4–K7.** A faster engine of unknown fidelity 
 | DEE-102 | kernel numeric tests | `ctest` green; GEMV vs reference < 1e-4; SNR inside the expected window |
 | DEE-103 | `--profile-dense` fix | sub-stages measured in `PURE_AR`; missing data reported on stderr |
 | DEE-104 | `RESULTS.md` + README/BENCHMARK corrections | every figure has a status and a source; no contradictions |
+| DEE-101b | `--dump-logits-jsonl` (engine side) + `--skip-ref/--skip-test/--max-pos` and `--json-out` in the gate | `tests/logit_dump.test.cpp` proves the dump feeds `quality_eval.py`; a jittered dump still fails the gate |
+| DEE-114 | `--expert-fmt {auto\|a2_8l\|hybrid}` on `--build-cache`, `[CACHE-LAYOUT]` summary, `tools/gate_g1.sh` | one command produces the G1 matrix and prints a verdict; the cache header already stored the per-layer format, so the reader needed no change |
 | DEE-113 | tokenizer fast path + differential ID test (added 2026-12-20) | `ctest -R tokenizer_ids` green; ≥ 5× on a 4 MiB document with identical IDs; absent special tag and missing merge result no longer drop text |
 
 ### Next (two weeks)
 | ID | Goal | Acceptance |
 |---|---|---|
-| DEE-101b | wire logit dumps from `llama.cpp` (its `--save-all-logits` → JSONL) and from our CLI (`--dump-top-k` → JSONL) | one command produces K1–K3 |
 | DEE-105 | MoE: `gemv_*_multi_raw(ptr[], n_exp, ...)`, 8 experts × 32 row-blocks across 4 threads | bit-exact equivalence test vs 8 separate calls; K5 ≥ 15 GB/s on device |
 | DEE-106 | cache: `--verify-cache` plus checksum | a corrupted file is caught before start, not after 200 tokens |
+| DEE-101c | wire `llama.cpp --save-all-logits` into the same JSONL schema (its own positions must be sliced with `--skip-ref/--max-pos`) | K1–K3 measured against an independent engine, not only against `--native` |
 | DEE-109 | roof re-measurement: the same kernel on 51 MB (i.e. not L3-resident) | the number lands in `RESULTS.md`; end of the "34 %" argument |
 
 ### Later (quarter)

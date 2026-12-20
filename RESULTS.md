@@ -71,7 +71,7 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
 - **Value:** —
 - **Status:** **UNMEASURED — blocking for v1.0**
 - **What we measure:** top-1 agreement, KL(ref‖test) on top-k, PPL ratio vs `llama.cpp` with the same GGUF, `temp=0`, 200 tokens, 3 prompts (technical EN, PL, code); separately for `--native` and for the A2 cache.
-- **Tool:** `python3 tools/quality_eval.py --compare ref.jsonl test.jsonl` (self-test: `--self-test`)
+- **Tool:** `./tools/gate_g1.sh <core.gguf> <engram.gguf>` runs the whole matrix (native / hybrid cache / A2-8L cache × 3 prompts × 200 tokens, temp 0) and prints the verdict; single comparison: `python3 tools/quality_eval.py --compare ref.jsonl test.jsonl --skip-ref N --max-pos 200 --json-out m.json`
 - **Owner:** DEE-101 / DEE-101b
 
 ## R-12 · Kernel numeric tests
@@ -103,6 +103,23 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
   and dropped (`<think>abc` lost 7 bytes, now 0); a merge whose result has no vocab
   entry keeps its children instead of emitting nothing for the whole pretoken;
   `token_diagnostics()` plus one stderr line at load report an inconsistent table.
+
+## R-14 · Gate G1 harness (tooling, not a measurement)
+- **Value:** the engine can now emit the exact input the gate needs: `--dump-logits-jsonl <path>` writes
+  `{"pos","next_id","topk":[[id,logit],…]}` per committed token (raw logits, no temperature, no
+  penalties), MTP draft/verify calls are excluded, and `--build-cache --expert-fmt a2_8l` produces the
+  reference-safe all-A2-8L cache (+~2.3 GiB) while `--expert-fmt auto` reproduces the historical layout.
+  `tools/gate_g1.sh` runs three configurations × three prompts × 200 tokens at temp 0 and prints the
+  pre-committed verdict (KEEP / SAFE-ONLY / NARROW, exit 0 / 2 / 3).
+- **Status:** TOOLING VERIFIED, QUALITY STILL **UNMEASURED** (2026-12-20). `tests/logit_dump.test.cpp`
+  writes 32 records with the same writer the CLI uses, runs `quality_eval.py --compare` on them and
+  checks that identical dumps pass while a jittered twin fails; `quality_eval.py --self-test` covers the
+  new `--skip-ref/--skip-test/--max-pos` slicing. The verdict logic was exercised on synthetic dumps
+  (both the KEEP and the SAFE-ONLY branch).
+- **Not verified here:** the numbers themselves. They require the 60 GB model on the target machine; this
+  sandbox cannot hold it, so R-11 stays UNMEASURED and blocks v1.0.
+- **Commands:** `./build/dynamic_engram_logit_dump`, `python3 tools/quality_eval.py --self-test`,
+  `./tools/gate_g1.sh <core.gguf> <engram.gguf>`
 
 ---
 
