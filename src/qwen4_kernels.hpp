@@ -271,16 +271,31 @@ inline void qwen4_hc_mix(
                 }
                 quantize_row_q8_0_fast(lo, xq_up, hc_lr);
             }
-            // Fuse w_up GEMV + sigmoid + 4-stream reduction per output dimension d (zero intermediate gate[] traffic!)
+            // 64-d Tiled Linear-Stream w_up Q8_0 VNNI + 8-wide AVX2 Sigmoid Reduction
+            // (eliminates 557 KiB stride jumps across c=0..3 and scalar expf calls!)
+            const int n_tiles = (n_embd + 63) / 64;
+            const __m256 vinv_hc = _mm256_set1_ps(inv_hc);
             #pragma omp for schedule(static)
-            for (int d = 0; d < n_embd; ++d) {
-                float acc = 0.0f;
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                const int d0 = ti * 64;
+                const int dl = std::min(64, n_embd - d0);
+                alignas(32) float acc[64];
+                alignas(32) float gbuf[64];
+                std::memset(acc, 0, static_cast<std::size_t>(dl) * sizeof(float));
                 for (int c = 0; c < hc; ++c) {
-                    const int row = c * n_embd + d;
-                    const float g = vec_dot_q8_0_q8_0_vnni(w_up + static_cast<std::size_t>(row) * rb_up, xq_up, hc_lr);
-                    acc += xn[row] * q4_sigmoid(g);
+                    const int row_base = c * n_embd + d0;
+                    const uint8_t *w_row = w_up + static_cast<std::size_t>(row_base) * rb_up;
+                    for (int i = 0; i < dl; ++i) {
+                        gbuf[i] = vec_dot_q8_0_q8_0_vnni(w_row + static_cast<std::size_t>(i) * rb_up, xq_up, hc_lr);
+                    }
+                    const float *xrow = xn + row_base;
+                    for (int i = 0; i < dl; ++i) acc[i] += xrow[i] * q4_sigmoid(gbuf[i]);
                 }
-                out_mixed[d] = acc * inv_hc;
+                int i = 0;
+                for (; i + 8 <= dl; i += 8) {
+                    _mm256_storeu_ps(out_mixed + d0 + i, _mm256_mul_ps(_mm256_load_ps(acc + i), vinv_hc));
+                }
+                for (; i < dl; ++i) out_mixed[d0 + i] = acc[i] * inv_hc;
             }
         }
         return;

@@ -1361,4 +1361,132 @@ inline void gemv_ggml_avx2(const uint8_t *w_base, uint32_t ggml_type, const floa
     }
 }
 
+// Single-thread pre-quantized per-32 BlockQ8_0 AVX-VNNI GEMV (bit-exact with gemv_ggml_avx2,
+// zero OpenMP fork, zero redundant activation quantization — used in 1-barrier native MoE pool).
+inline void gemv_ggml_vnni_preq_1t(
+    const uint8_t *w_base, uint32_t ggml_type, const BlockQ8_0 *xq, const float *x_f32,
+    float *y, int M, int K) {
+    const std::size_t row_bytes = ggml_row_bytes(ggml_type, K);
+    if (ggml_type == 8) {
+        for (int m = 0; m < M; ++m)
+            y[m] = vec_dot_q8_0_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq, K);
+    } else if (ggml_type == 12) {
+        for (int m = 0; m < M; ++m)
+            y[m] = vec_dot_q4_k_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq, K);
+    } else if (ggml_type == 13) {
+        for (int m = 0; m < M; ++m)
+            y[m] = vec_dot_q5_k_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq, K);
+    } else if (ggml_type == 14) {
+        gemv_q6_k_vnni(w_base, x_f32, y, M, K, 1);
+    } else if (ggml_type == 23) {
+        for (int m = 0; m < M; ++m)
+            y[m] = vec_dot_iq4_xs_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq, K);
+    } else if (ggml_type == 2) {
+        for (int m = 0; m < M; ++m)
+            y[m] = vec_dot_q4_0_q8_0_vnni(w_base + static_cast<std::size_t>(m) * row_bytes, xq, K);
+    } else {
+        gemv_ggml_avx2(w_base, ggml_type, x_f32, y, M, K, 1);
+    }
+}
+
+// ============================================================================
+// 64B-Aligned 8-Row Q4_0_SoA_tiled8 AVX-VNNI (exact 4.500 bpw, 20.92 GB/s on N100)
+// Ported from tensor-primitives-n100 Round 4 (bit-exact with Q4_0 AoS, zero split-loads).
+// Layout per 8-row tile t, per block b in [0..K/32-1]:
+//   qs:     8 x 16 B = 128 B (64B-aligned)
+//   scales: 8 x 2 B  =  16 B (16B-aligned)
+// ============================================================================
+struct Q4SoATiled8Mat {
+    int M = 0;
+    int K = 0;
+    std::vector<uint8_t>  qs;     // (M/8) * (K/32) * 128 bytes
+    std::vector<uint16_t> scales; // (M/8) * (K/32) * 8 fp16s
+};
+
+inline Q4SoATiled8Mat pack_q4_0_soa_tiled8_from_ggml(
+    const uint8_t *src, uint32_t src_type, int M, int K, int num_threads = 1) {
+    assert((M % 8) == 0 && (K % 32) == 0);
+    Q4SoATiled8Mat out;
+    out.M = M;
+    out.K = K;
+    const int n_tiles = M / 8;
+    const int nb = K / 32;
+    const std::size_t src_rb = ggml_row_bytes(src_type, K);
+    out.qs.resize(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nb) * 128ULL);
+    out.scales.resize(static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(nb) * 8ULL);
+
+    #pragma omp parallel num_threads(num_threads) if (num_threads > 1 && n_tiles >= 8)
+    {
+        std::vector<float> row(static_cast<std::size_t>(K));
+        #pragma omp for schedule(static)
+        for (int t = 0; t < n_tiles; ++t) {
+            for (int r = 0; r < 8; ++r) {
+                dequant_row_ggml(src + static_cast<std::size_t>(t * 8 + r) * src_rb, src_type, row.data(), K);
+                for (int b = 0; b < nb; ++b) {
+                    const float *p = row.data() + static_cast<std::size_t>(b) * 32ULL;
+                    float amax = 0.0f, vmax = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        const float av = std::fabs(p[i]);
+                        if (av > amax) { amax = av; vmax = p[i]; }
+                    }
+                    const float d  = (amax > 1e-12f) ? (vmax / -8.0f) : 0.0f;
+                    const float id = (std::fabs(d) > 1e-12f) ? (1.0f / d) : 0.0f;
+                    out.scales[(static_cast<std::size_t>(t) * nb + b) * 8ULL + r] = gguf_f32_to_f16(d);
+                    uint8_t *qr = out.qs.data() + (static_cast<std::size_t>(t) * nb + b) * 128ULL + r * 16;
+                    for (int i = 0; i < 16; ++i) {
+                        const int q0 = std::clamp<int>(static_cast<int>(std::floor(p[i]      * id + 8.5f)), 0, 15);
+                        const int q1 = std::clamp<int>(static_cast<int>(std::floor(p[i + 16] * id + 8.5f)), 0, 15);
+                        qr[i] = static_cast<uint8_t>(q0 | (q1 << 4));
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+inline __m256 q4_0_soa_tile8_dot_vnni(
+    const uint8_t *q_base, const uint16_t *s_base, const BlockQ8_0 *xq, int nb) noexcept {
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i zero   = _mm256_setzero_si256();
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *q_ptr = q_base + static_cast<std::size_t>(b) * 128ULL;
+        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq[b].qs));
+        #define Q4SOA_ROW(IDX, VAR)                                                           \
+            const __m128i raw_##IDX = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q_ptr + (IDX) * 16)); \
+            const __m256i wu_##IDX  = _mm256_set_m128i(                                       \
+                _mm_and_si128(_mm_srli_epi16(raw_##IDX, 4), mask0f),                          \
+                _mm_and_si128(raw_##IDX, mask0f));                                            \
+            const __m256i VAR = _mm256_dpbusd_epi32(zero, wu_##IDX, x);
+        Q4SOA_ROW(0, p0) Q4SOA_ROW(1, p1) Q4SOA_ROW(2, p2) Q4SOA_ROW(3, p3)
+        Q4SOA_ROW(4, p4) Q4SOA_ROW(5, p5) Q4SOA_ROW(6, p6) Q4SOA_ROW(7, p7)
+        #undef Q4SOA_ROW
+        const __m256i s03 = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
+        const __m128i d03 = _mm_add_epi32(_mm256_castsi256_si128(s03), _mm256_extracti128_si256(s03, 1));
+        const __m256i s47 = _mm256_hadd_epi32(_mm256_hadd_epi32(p4, p5), _mm256_hadd_epi32(p6, p7));
+        const __m128i d47 = _mm_add_epi32(_mm256_castsi256_si128(s47), _mm256_extracti128_si256(s47, 1));
+        const __m256 fdot = _mm256_cvtepi32_ps(_mm256_set_m128i(d47, d03));
+        const __m256 wd   = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(s_base + static_cast<std::size_t>(b) * 8ULL)));
+        const __m256 term = _mm256_fmadd_ps(_mm256_mul_ps(wd, _mm256_set1_ps(xq[b].d)), fdot,
+                                            _mm256_mul_ps(wd, _mm256_set1_ps(xq[b].bias_q4)));
+        acc = _mm256_add_ps(acc, term);
+    }
+    return acc;
+}
+
+inline void gemv_q4_0_soa_tiled8_vnni(
+    const Q4SoATiled8Mat &W, const BlockQ8_0 *xq, float *y, int num_threads = 1) {
+    const int n_tiles = W.M / 8;
+    const int nb = W.K / 32;
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && n_tiles >= 4)
+    for (int t = 0; t < n_tiles; ++t) {
+        const __m256 acc = q4_0_soa_tile8_dot_vnni(
+            W.qs.data() + static_cast<std::size_t>(t) * nb * 128ULL,
+            W.scales.data() + static_cast<std::size_t>(t) * nb * 8ULL,
+            xq, nb);
+        _mm256_storeu_ps(y + t * 8, acc);
+    }
+}
+
 } // namespace n100

@@ -1379,28 +1379,50 @@ struct Qwen4MoeRuntime {
             std::memset(moe_acc.data(), 0, D_MODEL * sizeof(float));
 
             if (mode == Qwen4RunMode::NATIVE_GGUF) {
-                gemv_ggml_avx2(L.sh_g, L.t_sh_g, mixed_x.data(), sh_g_out.data(), MOE_INTER, D_MODEL, num_threads);
-                gemv_ggml_avx2(L.sh_u, L.t_sh_u, mixed_x.data(), sh_u_out.data(), MOE_INTER, D_MODEL, num_threads);
-                for (int i = 0; i < MOE_INTER; ++i) sh_mid[i] = q4_silu(sh_g_out[i]) * sh_u_out[i];
-                if (calib_max) {
-                    for (int i = 0; i < MOE_INTER; ++i)
-                        (*calib_max)[l].inv_s_shexp_dn[i] = std::max((*calib_max)[l].inv_s_shexp_dn[i], std::fabs(sh_mid[i]));
-                }
-                gemv_ggml_avx2(L.sh_d, L.t_sh_d, sh_mid.data(), sh_out.data(), D_MODEL, MOE_INTER, num_threads);
-                for (int i = 0; i < D_MODEL; ++i) moe_acc[i] = sh_gate * sh_out[i];
+                // 1-Barrier 9-Expert Dynamic Pool (bit-exact with sequential per-32 BlockQ8_0 VNNI):
+                // Cuts 27 OMP barriers/layer -> 1 barrier/layer (1080 -> 40/tok), quantizes mixed_x ONCE
+                // instead of 18x/layer, and overlaps NVMe page faults across experts via schedule(dynamic, 1)!
+                alignas(64) BlockQ8_0 xq_moe[D_MODEL / 32];
+                quantize_row_q8_0_fast(mixed_x.data(), xq_moe, D_MODEL);
+                alignas(64) float exp_out[1 + TOP_K][D_MODEL];
+                alignas(64) float exp_mid[1 + TOP_K][MOE_INTER];
+                const int n_jobs = 1 + TOP_K;
+                const int nt = std::min(std::max(num_threads, 1), 4);
 
-                for (int k = 0; k < TOP_K; ++k) {
-                    const int eid = top_e[k];
-                    gemv_ggml_avx2(L.exps_g + static_cast<std::size_t>(eid) * L.exp_g_stride, L.t_exps_g, mixed_x.data(), sh_g_out.data(), MOE_INTER, D_MODEL, num_threads);
-                    gemv_ggml_avx2(L.exps_u + static_cast<std::size_t>(eid) * L.exp_u_stride, L.t_exps_u, mixed_x.data(), sh_u_out.data(), MOE_INTER, D_MODEL, num_threads);
-                    for (int i = 0; i < MOE_INTER; ++i) sh_mid[i] = q4_silu(sh_g_out[i]) * sh_u_out[i];
-                    if (calib_max) {
-                        for (int i = 0; i < MOE_INTER; ++i)
-                            (*calib_max)[l].inv_s_exp_dn[i] = std::max((*calib_max)[l].inv_s_exp_dn[i], std::fabs(sh_mid[i]));
+                #pragma omp parallel num_threads(nt) if (nt > 1)
+                {
+                    alignas(32) float eg[MOE_INTER], eu[MOE_INTER];
+                    alignas(64) BlockQ8_0 xq_mid[MOE_INTER / 32];
+                    #pragma omp for schedule(dynamic, 1)
+                    for (int ji = 0; ji < n_jobs; ++ji) {
+                        if (ji == 0) {
+                            gemv_ggml_vnni_preq_1t(L.sh_g, L.t_sh_g, xq_moe, mixed_x.data(), eg, MOE_INTER, D_MODEL);
+                            gemv_ggml_vnni_preq_1t(L.sh_u, L.t_sh_u, xq_moe, mixed_x.data(), eu, MOE_INTER, D_MODEL);
+                            for (int i = 0; i < MOE_INTER; ++i) exp_mid[0][i] = q4_silu(eg[i]) * eu[i];
+                            quantize_row_q8_0_fast(exp_mid[0], xq_mid, MOE_INTER);
+                            gemv_ggml_vnni_preq_1t(L.sh_d, L.t_sh_d, xq_mid, exp_mid[0], exp_out[0], D_MODEL, MOE_INTER);
+                        } else {
+                            const int k = ji - 1;
+                            const int eid = top_e[k];
+                            gemv_ggml_vnni_preq_1t(L.exps_g + static_cast<std::size_t>(eid) * L.exp_g_stride, L.t_exps_g, xq_moe, mixed_x.data(), eg, MOE_INTER, D_MODEL);
+                            gemv_ggml_vnni_preq_1t(L.exps_u + static_cast<std::size_t>(eid) * L.exp_u_stride, L.t_exps_u, xq_moe, mixed_x.data(), eu, MOE_INTER, D_MODEL);
+                            for (int i = 0; i < MOE_INTER; ++i) exp_mid[ji][i] = q4_silu(eg[i]) * eu[i];
+                            quantize_row_q8_0_fast(exp_mid[ji], xq_mid, MOE_INTER);
+                            gemv_ggml_vnni_preq_1t(L.exps_d + static_cast<std::size_t>(eid) * L.exp_d_stride, L.t_exps_d, xq_mid, exp_mid[ji], exp_out[ji], D_MODEL, MOE_INTER);
+                        }
                     }
-                    gemv_ggml_avx2(L.exps_d + static_cast<std::size_t>(eid) * L.exp_d_stride, L.t_exps_d, sh_mid.data(), sh_out.data(), D_MODEL, MOE_INTER, num_threads);
+                }
+                if (calib_max) {
+                    for (int i = 0; i < MOE_INTER; ++i) {
+                        (*calib_max)[l].inv_s_shexp_dn[i] = std::max((*calib_max)[l].inv_s_shexp_dn[i], std::fabs(exp_mid[0][i]));
+                        for (int k = 0; k < TOP_K; ++k)
+                            (*calib_max)[l].inv_s_exp_dn[i] = std::max((*calib_max)[l].inv_s_exp_dn[i], std::fabs(exp_mid[k + 1][i]));
+                    }
+                }
+                for (int i = 0; i < D_MODEL; ++i) moe_acc[i] = sh_gate * exp_out[0][i];
+                for (int k = 0; k < TOP_K; ++k) {
                     const float w = top_w[k];
-                    for (int i = 0; i < D_MODEL; ++i) moe_acc[i] += w * sh_out[i];
+                    for (int i = 0; i < D_MODEL; ++i) moe_acc[i] += w * exp_out[k + 1][i];
                 }
                 st.moe_cpu_ms += (now_ms() - tm0);
             } else {

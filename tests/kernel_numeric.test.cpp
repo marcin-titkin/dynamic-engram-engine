@@ -12,6 +12,7 @@
 // and thread-count determinism. No model file, no AVX-VNNI required (both kernels are AVX2/F16C).
 
 #include "kernel_a2_4l_tile256.hpp"
+#include "kernel_gguf_qk.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -306,10 +307,43 @@ void test_packer_snr_bounds() {
     REQUIRE(snr8 > snr4 + 3.0);
 }
 
+void test_q4_0_soa_tiled8_parity() {
+    constexpr int M = 64, K = 512;
+    GaussRng rng(0xBEEF);
+    std::vector<float> W(static_cast<std::size_t>(M) * K);
+    std::vector<float> x(K);
+    rng.fill(W.data(), W.size());
+    rng.fill(x.data(), x.size());
+
+    // Pack F32 weights (ggml_type=0) into AoS Q4_0 and SoA Q4_0_SoA_tiled8
+    std::vector<uint8_t> aos(static_cast<std::size_t>(M) * (K / 32) * Q4_0_BLOCK_BYTES);
+    convert_ggml_mat_to_q4_0(reinterpret_cast<const uint8_t *>(W.data()), 0, M, K, aos.data(), 2);
+    Q4SoATiled8Mat soa = pack_q4_0_soa_tiled8_from_ggml(reinterpret_cast<const uint8_t *>(W.data()), 0, M, K, 2);
+
+    std::vector<float> y_aos(M, 0.0f), y_soa(M, 0.0f);
+    const float *px = x.data();
+    float *py_aos = y_aos.data();
+    gemm_q4_0_vnni_batch(aos.data(), &px, 1, &py_aos, M, K, 2);
+
+    alignas(64) BlockQ8_0 xq[K / 32];
+    quantize_row_q8_0_fast(x.data(), xq, K);
+    gemv_q4_0_soa_tiled8_vnni(soa, xq, y_soa.data(), 2);
+
+    double err2 = 0.0, ref2 = 0.0;
+    for (int m = 0; m < M; ++m) {
+        double d = static_cast<double>(y_soa[m]) - static_cast<double>(y_aos[m]);
+        err2 += d * d;
+        ref2 += static_cast<double>(y_aos[m]) * static_cast<double>(y_aos[m]);
+    }
+    const double rel = std::sqrt(err2 / (ref2 + 1e-30));
+    std::printf("  [ok] Q4_0_SoA_tiled8 vs Q4_0 AoS VNNI parity: rel err %.2e\n", rel);
+    REQUIRE(rel < 1e-5);
+}
+
 } // namespace
 
 int main() {
-    std::printf("[kernel-numeric] A2-4L / A2-8L correctness and packer quality\n");
+    std::printf("[kernel-numeric] A2-4L / A2-8L / Q4_0_SoA_tiled8 correctness and packer quality\n");
     test_fwht_is_orthogonal_involution();
     test_activation_bias_encoding();
     test_a2_4l_gemv_matches_decoded_reference(false);
@@ -318,6 +352,7 @@ int main() {
     test_a2_8l_gemv_matches_decoded_reference(true);
     test_gemv_thread_determinism();
     test_packer_snr_bounds();
+    test_q4_0_soa_tiled8_parity();
     std::printf("[kernel-numeric] ALL PASS\n");
     return 0;
 }
