@@ -319,6 +319,25 @@ Reference machine: GMKtec NucBox G3, Intel N100 (4C/4T Gracemont), 1× DDR4-3200
   be the amplifier; (b) target hardware reaches ≥ 50 GB/s so the compute side matters again; (c) the A2
   packing is rebuilt and re-measured under v4 with matched prefill.
 
+## R-21 · Native VNNI 1-barrier dynamic MoE pool, linear-stream HC `w_up`, and `Q4_0_SoA_tiled8` (commit `503f275`)
+- **Status:** `MEASURED` (2026-12-22, `cooling_profile=external_fan`, `dTh=0`, `main` fast-forward merge from `feat/native-vnni-soatiled8-pool`).
+- **Changes verified:**
+  1. `src/qwen4_moe_runtime.hpp` + `src/kernel_gguf_qk.hpp` (`gemv_ggml_vnni_preq_1t`): replaced 27 sequential OpenMP forks/layer (`1080/tok`) and 18 redundant `mixed_x` quantizations/layer (`720/tok`) in `--native` MoE with a **1-barrier dynamic 9-expert pool** (`schedule(dynamic, 1)`, single `mixed_x` quantize/layer, deterministic `0..8` reduction).
+  2. `src/qwen4_kernels.hpp`: converted native `Q8_0` `qwen4_hc_mix` `w_up` loop to **64-d tiled linear streaming**, eliminating `557 KiB` cross-branch stride jumps.
+  3. `src/kernel_gguf_qk.hpp` + `tests/kernel_numeric.test.cpp`: ported 64B-aligned 8-row **`Q4_0_SoA_tiled8`** (`d = vmax / -8.0f`) with unit parity test (`rel err = 2.46e-07`, `PASS`).
+- **Measured results:**
+
+| Metric / Gate | Baseline (`3fc6f56` / `db8f1d7`) | Commit `503f275` | Status |
+|---|---:|---:|---|
+| `ctest` model-free suite (`build/`) | 8/8 PASS | **8/8 PASS** (`Q4_0_SoA_tiled8` `rel err 2.46e-07`) | `MEASURED` |
+| `--native` MoE (`4T PASSIVE`, 30 tok `en_tech`, warm) | `277.2 ms/tok` (`2.07 tok/s`) | **`176.6 ms/tok` (`1.57×` faster MoE; `2.46 tok/s`, `+18.8%`)** | `MEASURED` |
+| `--native` 30-tok logit parity vs `3fc6f56` (`quality_eval.py`) | Reference | **`100.00%` top-1, `100.00%` top-20, `KL = 0.00000`, `PPL_rat = 1.0000`** | `MEASURED` |
+| `--native` `3T ACTIVE` (`en_tech`: 200-tok replay / 30-tok gen) | — | **`3.70 tok/s` replay (`54.1 s`) / `3.87 tok/s` avg (`5.78 tok/s` BEST)** (`dense 91.8 + hc 26.7 + moe 133.8 + lm 4.4 ms`) | `MEASURED` |
+| **Gate G1 `en_tech` (200 tok vs `g1_work/native_en_tech.jsonl`)** | `97.50%` / `KL 0.04837` | **`97.50%` top-1, `KL = 0.04837`, `PPL_rat = 1.0335`** (bit-exact with `db8f1d7`) | **`MEASURED` (`PASS`)** |
+| *Reverted experiment:* `Q4_0_SoA_tiled8` on 80 HC gates in `--native` | `hc 26.7 ms`, `3.87 tok/s` | `hc 15.4 ms` (`1.73×`), `4.51 tok/s`, **but Gate G1 FAIL 3/3** (`en_tech 85.5%/KL 0.222`, `pl_eng 84.5%/KL 0.513`, `code 89.5%/KL 0.059`) | **`FALSIFIED` (reverted)** |
+
+- **Caveat:** Measured with `cooling_profile=external_fan`; sustained `stock_closed` (6 W PL1 without external fan) remains `PENDING`.
+
 ---
 
 ## What is deliberately absent
