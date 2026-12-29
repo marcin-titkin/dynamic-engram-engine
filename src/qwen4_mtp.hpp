@@ -199,10 +199,8 @@ struct Qwen4MtpHead {
         v_cache = AlignedBuffer<int8_t>(static_cast<std::size_t>(max_seq_len) * 512ULL, false);
         k_scale = AlignedBuffer<uint16_t>(static_cast<std::size_t>(max_seq_len) * GQA_KV_HEADS, false);
         v_scale = AlignedBuffer<uint16_t>(static_cast<std::size_t>(max_seq_len) * GQA_KV_HEADS, false);
-        if (max_seq_len > QSA_TOP_K) {
-            idx_k_raw  = AlignedBuffer<float>(8ULL * QSA_IDX_DIM, false);
-            idx_k_pool = AlignedBuffer<uint16_t>(static_cast<std::size_t>(max_seq_len / QSA_KPOOL + 2) * QSA_IDX_DIM, false);
-        }
+        idx_k_raw  = AlignedBuffer<float>(8ULL * QSA_IDX_DIM, false);
+        idx_k_pool = AlignedBuffer<uint16_t>(static_cast<std::size_t>(max_seq_len / QSA_KPOOL + 2) * QSA_IDX_DIM, false);
         last_h_out = AlignedBuffer<float>(HC_DIM, false);
         loaded = true;
         return true;

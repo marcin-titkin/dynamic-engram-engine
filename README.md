@@ -132,10 +132,17 @@ Model weights are **not** included in this repository. Download the `unsloth/Qwe
 ```text
 /path/to/Qwen4-35B-A3B/
 ├── UD-Q4_K_M/
-│   └── Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf   (~23 GB)
+│   ├── Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf   (~23 GB)
+│   └── Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf   (~11.5 GB)
 └── engram/
     └── Qwen4-35B-A3B-engram-Q8_0.gguf_file           (~21 GB)
 ```
+
+> **Split GGUF note:** The built-in GGUF parser opens a single file. Download **both** shards and merge them once before building the cache or running `--native`:
+> ```bash
+> llama-gguf-split --merge Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+>                          Qwen4-35B-A3B-UD-Q4_K_M-merged.gguf
+> ```
 
 ### 4. Build the one-time tiered v2 cache (~10 GB)
 ```bash
