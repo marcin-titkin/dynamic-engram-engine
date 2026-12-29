@@ -21,8 +21,8 @@
 //   vpdpbusd      : per int32 lane: acc += sum_{j=0..3} a.u8[j] * b.s8[j],
 //                   wraparound, NO saturation.
 //   vgf2p8affineqb: per qword (4 qwords per ymm): matrix rows are the 8 bytes
-//                   of the A qword:
-//                   out.byte[i].bit[k] = parity(A.byte[k] & in.byte[i])
+//                   of the A qword in MSB-first order (A.byte[0] -> bit 7):
+//                   out.byte[i].bit[k] = parity(A.byte[7 - k] & in.byte[i])
 //                                       ^ b.byte[i].bit[k]
 
 #include <immintrin.h>
@@ -92,21 +92,21 @@ inline constexpr shuffle_idx_table g_shuffle_idx{};
 // ---------------------------------------------------------------------------
 // bit-exact AVX2 emulation of vgf2p8affineqb (GFNI)
 // ---------------------------------------------------------------------------
-// out.byte[i].bit[k] = parity(A.byte[k] & in.byte[i]) ^ b.byte[i].bit[k]
+// out.byte[i].bit[k] = parity(A.byte[7 - k] & in.byte[i]) ^ b.byte[i].bit[k]
 // ~8x16 ops per ymm vs 1 hardware op: correctness-first, optimize at M5
 // (all 11 upstream sites have b == 0 and most have a lane-constant A, so a
 // constexpr lookup-table specialisation is available later).
 inline __m256i gf2p8affine_epi64_epi8(__m256i x, __m256i A, __m256i b) noexcept {
     __m256i out = _mm256_setzero_si256();
     // clang-format off
-    const __m256i row0 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[0])));
-    const __m256i row1 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[1])));
-    const __m256i row2 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[2])));
-    const __m256i row3 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[3])));
-    const __m256i row4 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[4])));
-    const __m256i row5 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[5])));
-    const __m256i row6 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[6])));
-    const __m256i row7 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[7])));
+    const __m256i row0 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[7])));
+    const __m256i row1 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[6])));
+    const __m256i row2 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[5])));
+    const __m256i row3 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[4])));
+    const __m256i row4 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[3])));
+    const __m256i row5 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[2])));
+    const __m256i row6 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[1])));
+    const __m256i row7 = _mm256_shuffle_epi8(A, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(detail::g_shuffle_idx.t[0])));
     // clang-format on
     __m256i p;
     p = detail::byte_parity_epi8(_mm256_and_si256(row0, x)); out = _mm256_xor_si256(out, p);
